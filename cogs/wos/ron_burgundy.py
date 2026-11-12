@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.8.0'
+__version__ = '1.8.1'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -12,6 +12,10 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 /ron chat_recent work in every configured guild, and one shared tablet job queue
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
+v1.8.1: no waiting. HotBot posts the daily "Before reset" message on its own clock (default 23:45 UTC,
+`!ron daily time`), listing Stamina, Arena, Tyrant likes, stores closing at reset and events ending at
+reset. Pi Stamina/Arena notices are folded in, never posted separately. In WoS chat: the @all line,
+then one separate line per extra (likes, stores/events ending).
 v1.8.0: the daily Stamina and Arena reminders are ONE plain Discord message (no deadline line,
 no "action required" banner). In WoS Alliance Chat Ron types one "@all" Stamina + Arena line, then a
 separate line only when there is something extra to do (e.g. Tyrant likes, which also joins the
@@ -95,7 +99,8 @@ TYRANT_LIKES_LINE = 'Like the Frostdragon Tyrant for free gems (day {n} of {days
 # Daily reset reminders from the Pi are combined into one message per UTC day.
 DAILY_RESET_ITEMS = {'Stamina': ('Collect your Stamina and Intel rewards', 'collect your Stamina and Intel'),
                      'Arena': ('Use your Arena attempts', 'use your Arena attempts')}
-DAILY_RESET_HOLD = timedelta(seconds=120)  # wait this long for the partner reminder
+DAILY_RESET_DEFAULTS = {'on': True, 'hour': 23, 'minute': 45, 'chat': True}
+DAILY_STORE_NAME = re.compile(r'\b(store|shop|trading|market|exchange)\b', re.I)
 DAILY_RESET_EXTRA = re.compile(r'\b(store|shop)\b', re.I)
 TYRANT_BATTLE_TITLE = re.compile(r'frost\s*dragon\s+tyrant', re.I)
 # Pi notices about the Tyrant store, sign-up or event end are not the battle itself.
@@ -160,6 +165,44 @@ def daily_reset_day(kind, data, now=None):
  return day, deadline
 
 
+def daily_reset_cfg(b):
+ saved = b.get('daily_reset_cfg') if isinstance(b.get('daily_reset_cfg'), dict) else {}
+ cfg = {**DAILY_RESET_DEFAULTS, **saved}
+ cfg['on'], cfg['chat'] = bool(cfg['on']), bool(cfg['chat'])
+ for key, high, fallback in (('hour', 23, 23), ('minute', 59, 45)):
+  if not (type(cfg.get(key)) is int and 0 <= cfg[key] <= high):
+   cfg[key] = fallback
+ return cfg
+
+
+def ending_at_reset(b, reset):
+ """(stores closing, events ending) at this reset, from verified calendar end times."""
+ stores, events, seen = [], [], set()
+ for e in (b.get('events') or {}).values():
+  if not isinstance(e, dict) or e.get('time_evidence') != 'detail_popup' or e.get('duration_source') == 'rule':
+   continue
+  title = str(e.get('title') or '').strip()
+  end = parsed_utc(e.get('end_utc'))
+  if not safe_title(title) or end is None or title.casefold() in seen:
+   continue
+  if not reset - timedelta(hours=1) < end <= reset + timedelta(minutes=5):
+   continue
+  rule = (b.get('rules') or {}).get(title)
+  rule = rule if isinstance(rule, dict) else {}
+  # Officers' mutes: the whole event, or only its end warnings.
+  if b['alerts'].get(title) is False and rule.get('end_on') is not True:
+   if not (DAILY_STORE_NAME.search(title) or rule.get('kind') == 'shop'):
+    continue
+  if b['alerts'].get(title + ' — ending reminder') is False or rule.get('end_on') is False:
+   continue
+  store = bool(DAILY_STORE_NAME.search(title) or rule.get('kind') == 'shop' or 'shop_window_hours' in rule)
+  if is_battle_slot_event(title) and not store:
+   continue  # a battle's calendar cycle end is not a real deadline
+  seen.add(title.casefold())
+  (stores if store else events).append(title)
+ return sorted(stores), sorted(events)
+
+
 def daily_reset_chat(titles):
  """The single @all Alliance Chat line for the combined daily reminder."""
  parts = [DAILY_RESET_ITEMS[t][1] for t in ('Stamina', 'Arena') if t in titles]
@@ -199,7 +242,7 @@ def baseline():
          'helpall': {'chat_locked': False, 'armed_until': None, 'armed_by': '', 'desired': None,
                      'updated_utc': None, 'updated_by': ''},
          'tyrant_likes': json.loads(json.dumps(TYRANT_LIKES_DEFAULTS)),
-         'daily_reset': {}}
+         'daily_reset': {}, 'daily_reset_cfg': dict(DAILY_RESET_DEFAULTS)}
 
 
 def normalize(raw):
@@ -933,9 +976,8 @@ class RonBurgundyCog(commands.Cog):
     day = tyrant_like_due(cfg, now)
     if day is None:
      continue
-    group = (b.get('daily_reset') or {}).get(day)
-    if isinstance(group, dict) and group.get('state') == 'held':
-     continue  # it joins today's Stamina/Arena message when that posts
+    if daily_reset_cfg(b)['on']:
+     continue  # included in the daily "Before reset" message
     # Mark the day first: a restart can never post the same day twice.
     cfg['sent'][day] = utcnow()
     for old in sorted(cfg['sent'])[:-20]:
@@ -978,104 +1020,104 @@ class RonBurgundyCog(commands.Cog):
   return True
 
  def _hold_daily_reset(self, b, reset_day, title, data):
-  """Collect a daily Stamina/Arena reminder into today's single combined message."""
+  """Fold a Pi daily Stamina/Arena notice into today's message (never posted on its own)."""
   day, deadline = reset_day
   groups = b.setdefault('daily_reset', {})
   group = groups.get(day)
   if not isinstance(group, dict):
-   group = {'state': 'held', 'first_utc': utcnow(), 'deadline_utc': deadline.isoformat(),
-            'titles': [], 'extra': []}
+   group = {'state': 'waiting', 'deadline_utc': deadline.isoformat(), 'titles': [], 'extra': []}
    groups[day] = group
    for old in sorted(groups)[:-10]:
     groups.pop(old, None)
-  if group.get('state') != 'held':
-   # Arrived after today's message went out: post just this item, same plain format.
-   group.setdefault('late', [])
-   if title in group['titles'] or title in group['late']:
-    return
-   group['late'].append(title)
-   group.setdefault('late_lines', []).append(DAILY_RESET_ITEMS[title][0])
-   group['state_late'] = 'held'
-   return
-  if title not in group['titles']:
+  if title not in group.setdefault('titles', []):
    group['titles'].append(title)
   # The Pi may add a store line ("store daily on"); keep only that kind of extra line.
+  extra = group.setdefault('extra', [])
   for line in str(data.get('summary') or '').splitlines():
    line = ' '.join(line.split())[:200]
-   if line and DAILY_RESET_EXTRA.search(line) and line not in group['extra'] and len(group['extra']) < 3:
-    group['extra'].append(line)
+   if line and DAILY_RESET_EXTRA.search(line) and line not in extra and len(extra) < 3:
+    extra.append(line)
+
+ def _daily_reset_lines(self, b, day, reset, take_likes=False):
+  """(Discord lines, chat extras, likes taken) for the UTC day ending at `reset`."""
+  group = (b.get('daily_reset') or {}).get(day)
+  group = group if isinstance(group, dict) else {}
+  lines, chat = [], []
+  titles = [t for t in ('Stamina', 'Arena') if b['alerts'].get(t, False)]
+  lines += [DAILY_RESET_ITEMS[t][0] for t in titles]
+  cfg = tyrant_likes_cfg(b)
+  number = tyrant_like_number(cfg, day)
+  if number is not None:
+   lines.append(TYRANT_LIKES_LINE.format(n=number, days=cfg['days']))
+   if cfg['chat']:
+    chat.append(TYRANT_LIKES_CHAT)
+   if take_likes:
+    cfg['sent'][day] = utcnow()
+    for old in sorted(cfg['sent'])[:-20]:
+     cfg['sent'].pop(old, None)
+    b['tyrant_likes'] = cfg
+  pi_store = list(group.get('extra') or [])
+  stores, events = ending_at_reset(b, reset)
+  stores = [t for t in stores if not any(t.casefold() in x.casefold() for x in pi_store)]
+  lines += pi_store
+  lines += [f'{t} closes at reset - spend what you have left' if DAILY_STORE_NAME.search(t)
+            else f'{t} store closes at reset - spend what you have left' for t in stores]
+  lines += [f'{t} ends at reset' for t in events]
+  names = [x for x in (wos_chat_text(t) for t in stores + events) if x]
+  if names:
+   text = 'Also ending at reset: ' + ', '.join(names) + '. Spend or claim what you have left.'
+   while len(text) > 180 and len(names) > 1:
+    names.pop()
+    text = 'Also ending at reset: ' + ', '.join(names) + ' and more. Spend or claim what you have left.'
+   if CHAT_TEXT.fullmatch(text):
+    chat.append(text)
+  return lines, titles, chat, number is not None
 
  async def _daily_reset_tick(self, now=None):
-  """Post each held daily reminder once: every Ron channel, plus one @all chat line."""
+  """At the set time, post today's single "Before reset" message once per guild,
+  then the @all chat line and one separate chat line per extra. No waiting."""
   now = now or datetime.now(timezone.utc)
   queued = False
   async with self._lock:
    guild_ids = self._guild_ids()
-   chat_lines = {}  # day -> (gid, reset, @all text, likes)
+   today = now.date()
+   day = today.isoformat()
+   reset = datetime.combine(today + timedelta(days=1), time_cls(0), timezone.utc)
+   chat_plan = None
    for gid in guild_ids:
     b = self._read(gid)
-    groups = b.get('daily_reset') if isinstance(b.get('daily_reset'), dict) else {}
-    changed = False
-    for day, group in sorted(groups.items()):
-     if not isinstance(group, dict):
-      continue
-     deadline = parsed_utc(group.get('deadline_utc'))
-     channels = list(dict.fromkeys(self.bot.settings.feature_channels(gid, 'ron')))
-     if group.get('state_late') == 'held':
-      # Late single item: post on its own.
-      group['state_late'] = 'posted'
-      changed = True
-      if deadline and now < deadline:
-       for n, line in enumerate(group.get('late_lines') or []):
-        nid = f'dailyreset_{day.replace("-", "")}_late{n}'  # setdefault: never re-posted
-        for cid in channels:
-         b['deliveries'].setdefault(nid + ':' + str(cid), {
-          'id': nid, 'channel_id': int(cid), 'title': 'Before reset',
-          'data': {'notice_type': 'daily_reset', 'lines': [line]}, 'state': 'queued'})
-         queued = True
-      continue
-     if group.get('state') != 'held':
-      continue
-     first = parsed_utc(group.get('first_utc')) or now
-     wanted = {t for t in DAILY_RESET_ITEMS if b['alerts'].get(t, False)}
-     ready = (wanted <= set(group['titles']) or now - first >= DAILY_RESET_HOLD
-              or (deadline is not None and deadline - now <= timedelta(minutes=2)))
-     if not ready:
-      continue
-     group['state'] = 'posted'
-     group['posted_utc'] = utcnow()
-     changed = True
-     if deadline is None or now >= deadline:
-      continue  # reset already passed (e.g. long outage): stay silent
-     lines = [DAILY_RESET_ITEMS[t][0] for t in ('Stamina', 'Arena') if t in group['titles']]
-     lines += list(group.get('extra') or [])
-     cfg = tyrant_likes_cfg(b)
-     number = tyrant_like_number(cfg, day)
-     if number is not None:
-      lines.append(TYRANT_LIKES_LINE.format(n=number, days=cfg['days']))
-      cfg['sent'][day] = utcnow()
-      for old in sorted(cfg['sent'])[:-20]:
-       cfg['sent'].pop(old, None)
-      b['tyrant_likes'] = cfg
-     nid = 'dailyreset_' + day.replace('-', '')
+    cfg = daily_reset_cfg(b)
+    if not cfg['on'] or now < datetime.combine(today, time_cls(cfg['hour'], cfg['minute']), timezone.utc):
+     continue
+    groups = b.setdefault('daily_reset', {})
+    group = groups.setdefault(day, {'titles': [], 'extra': []})
+    if group.get('state') == 'posted':
+     continue
+    # Mark first: a restart can never post the same day twice.
+    group['state'] = 'posted'
+    group['posted_utc'] = utcnow()
+    for old in sorted(groups)[:-10]:
+     groups.pop(old, None)
+    lines, titles, extras, _ = self._daily_reset_lines(b, day, reset, take_likes=True)
+    channels = list(dict.fromkeys(self.bot.settings.feature_channels(gid, 'ron')))
+    nid = 'dailyreset_' + day.replace('-', '')
+    if lines:
      for cid in channels:
       b['deliveries'].setdefault(nid + ':' + str(cid), {
        'id': nid, 'channel_id': int(cid), 'title': 'Before reset',
        'data': {'notice_type': 'daily_reset', 'lines': lines}, 'state': 'queued'})
       queued = True
-     if channels:
-      prev = chat_lines.get(day)
-      titles = set(group['titles']) | (prev[4] if prev else set())
-      likes = (prev[3] if prev else False) or (number is not None and cfg['chat'])
-      chat_lines[day] = (prev[0] if prev else gid, deadline, daily_reset_chat(titles), likes, titles)
-    if changed:
-     self._save(b, gid)
-   for day, (gid, reset, text, likes, _titles) in sorted(chat_lines.items()):
+    if channels and cfg['chat'] and chat_plan is None and (titles or extras):
+     chat_plan = (gid, titles, extras)
+    self._save(b, gid)
+   if chat_plan is not None:
+    gid, titles, extras = chat_plan
     tag = day.replace('-', '')
-    # The @all line first, then a separate line only for something extra.
-    self._queue_reset_chat(guild_ids, gid, 'chat_dailyreset_' + tag, text, reset)
-    if likes:
-     self._queue_reset_chat(guild_ids, gid, 'chat_tyrantlike_' + tag, TYRANT_LIKES_CHAT, reset)
+    # The @all line first, then a separate line for each extra thing to do.
+    self._queue_reset_chat(guild_ids, gid, 'chat_dailyreset_' + tag, daily_reset_chat(titles), reset)
+    for n, text in enumerate(extras):
+     job = 'chat_tyrantlike_' + tag if text == TYRANT_LIKES_CHAT else f'chat_dailyextra_{tag}_{n}'
+     self._queue_reset_chat(guild_ids, gid, job, text, reset)
   if queued:
    await self._deliver_pending()
 
@@ -1967,6 +2009,7 @@ class RonBurgundyCog(commands.Cog):
                 '`!ron diagnose` — queue Chat, Task List, Mail, Calendar and Help checks\n'
                 '`!ron monitor on|off|status` — start or stop the Pi monitor\n'
                 '`!ron remind` — event reminders: daily briefing, "ends in 24 h/1 h", store reminders (`!ron remind help`)\n'
+                '`!ron daily` — the daily "Before reset" message (Stamina, Arena, likes, stores/events ending): `on|off`, `time 23:45`, `chat on|off`\n'
                 '`!ron likes` — daily "like the Frostdragon Tyrant for gems" reminder after Tyrant (15 min before reset)\n'
                 '`!ron helpall on|off|status` — control Alliance Help All on the Pi\n'
                 'In WoS Alliance Chat, R4/R5 can type `!ron helpall on|off` any time.\n'
@@ -2401,6 +2444,70 @@ class RonBurgundyCog(commands.Cog):
       r.pop(a, None)
    return 'Event reminders are back to the defaults.'
   await self._remind_edit(ctx, mutate)
+
+ def _daily_summary(self, b, now=None):
+  now = now or datetime.now(timezone.utc)
+  cfg = daily_reset_cfg(b)
+  day = now.date().isoformat()
+  reset = datetime.combine(now.date() + timedelta(days=1), time_cls(0), timezone.utc)
+  lines, titles, extras, _ = self._daily_reset_lines(b, day, reset)
+  out = [f"**Daily \"Before reset\" message: {'ON' if cfg['on'] else 'OFF'}** at "
+         f"{cfg['hour']:02d}:{cfg['minute']:02d} UTC (<t:{int(datetime.combine(now.date(), time_cls(cfg['hour'], cfg['minute']), timezone.utc).timestamp())}:t> your time). "
+         f"WoS chat: {'ON' if cfg['chat'] else 'OFF'}",
+         'Today it would say:', alert_text('Before reset', {'notice_type': 'daily_reset', 'lines': lines})
+         or '(nothing — Stamina and Arena are muted)',
+         'Change: `!ron daily on|off` · `!ron daily time 23:45` · `!ron daily chat on|off`']
+  return '\n'.join(out)[:1900]
+
+ async def _daily_edit(self, ctx, mutate):
+  async with self._lock:
+   b = self._read(ctx.guild.id)
+   cfg = daily_reset_cfg(b)
+   reply = mutate(cfg)
+   b['daily_reset_cfg'] = cfg
+   self._save(b, ctx.guild.id)
+  await ctx.send(reply, allowed_mentions=discord.AllowedMentions.none())
+
+ @ron_prefix.group(name='daily', invoke_without_command=True)
+ async def ron_prefix_daily(self, ctx: commands.Context, state: str = ''):
+  if not await self._prefix_manager(ctx):
+   return
+  value = state.strip().lower()
+  if not value:
+   await ctx.send(self._daily_summary(self._read(ctx.guild.id)), allowed_mentions=discord.AllowedMentions.none())
+   return
+  if value not in ('on', 'off'):
+   await ctx.send('Usage: `!ron daily`, `!ron daily on|off`, `!ron daily time 23:45`, `!ron daily chat on|off`.')
+   return
+  def mutate(cfg):
+   cfg['on'] = value == 'on'
+   return f"Daily \"Before reset\" message **{'ON' if cfg['on'] else 'OFF'}**."
+  await self._daily_edit(ctx, mutate)
+
+ @ron_prefix_daily.command(name='time')
+ async def ron_daily_time(self, ctx: commands.Context, hhmm: str = ''):
+  if not await self._prefix_manager(ctx):
+   return
+  m = re.fullmatch(r'([01]?\d|2[0-3]):([0-5]\d)', hhmm.strip())
+  if not m:
+   await ctx.send('Give the time as HH:MM in UTC, e.g. `!ron daily time 23:45` (15 min before reset, 9:45am Brisbane).')
+   return
+  def mutate(cfg):
+   cfg['hour'], cfg['minute'] = int(m.group(1)), int(m.group(2))
+   return f"Daily \"Before reset\" message time: **{cfg['hour']:02d}:{cfg['minute']:02d} UTC**."
+  await self._daily_edit(ctx, mutate)
+
+ @ron_prefix_daily.command(name='chat')
+ async def ron_daily_chat(self, ctx: commands.Context, state: str = ''):
+  if not await self._prefix_manager(ctx):
+   return
+  if state.lower() not in ('on', 'off'):
+   await ctx.send('Usage: `!ron daily chat on|off` (the @all line and extra lines in WoS Alliance Chat).')
+   return
+  def mutate(cfg):
+   cfg['chat'] = state.lower() == 'on'
+   return f"Daily reminder in WoS Alliance Chat: **{'ON' if cfg['chat'] else 'OFF'}**."
+  await self._daily_edit(ctx, mutate)
 
  @ron_prefix.group(name='likes', aliases=['like', 'tyrantlikes'], invoke_without_command=True)
  async def ron_prefix_likes(self, ctx: commands.Context, state: str = ''):
