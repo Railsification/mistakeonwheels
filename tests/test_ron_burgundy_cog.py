@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.1.0'
+__version__ = '1.2.0'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -317,19 +317,103 @@ class RonCogTests(unittest.TestCase):
         self.assertEqual(self.jobs('chat_send'), [])
         self.assertEqual(self.bot.channels[1110].sent, [])
 
-    def test_stamina_reminder_is_typed_once_even_with_two_participating_guilds(self):
-        expires = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
-        original = ron.routine_chat_reminder
-        ron.routine_chat_reminder = lambda item, now=None: (
-            'Stamina reset reminder: collect unclaimed Stamina and Intel rewards before 00:00 UTC.', expires)
+    def daily(self, ident, title, minutes_to_reset=16):
+        reset = (datetime.now(timezone.utc) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        if reset - datetime.now(timezone.utc) > timedelta(hours=2):
+            reset -= timedelta(days=1)
+        self.reset = reset
+        return {'id': ident, 'kind': 'notification', 'data': {
+            'title': title, 'purpose': 'daily_' + title.lower(), 'rule_source': 'daily routine',
+            'action_required': True, 'summary': 'Check any uncollected daily rewards before reset.',
+            'deadline_utc': reset.isoformat(), 'event_date': (reset - timedelta(days=1)).date().isoformat()}}
+
+    def daily_window(self):
+        """Daily reset reminders only exist in the 2 h before 00:00 UTC; move the clock there."""
+        now = datetime.now(timezone.utc)
+        return now.hour >= 22
+
+    def test_stamina_and_arena_post_as_one_plain_message_and_one_chat_line(self):
+        fake_now = datetime.now(timezone.utc).replace(hour=23, minute=44, second=0, microsecond=0)
+        reset = fake_now.replace(hour=0, minute=0) + timedelta(days=1)
+        real = ron.daily_reset_day
+        ron.daily_reset_day = lambda kind, data, now=None: real(kind, data, fake_now)
         try:
-            item = {'id': 'stamina_000000001', 'kind': 'notification', 'data': {
-                'title': 'Stamina', 'summary': 'Stamina reminder', 'action_required': True}}
-            self.sync(item)
-            self.sync(item)
+            self.sync({'id': 'caps_0000000001', 'kind': 'capabilities', 'data': {'chat_send_calibrated': True}})
+            def item(ident, title):
+                return {'id': ident, 'kind': 'notification', 'data': {
+                    'title': title, 'rule_source': 'daily routine', 'action_required': True,
+                    'summary': 'Check before reset.', 'deadline_utc': reset.isoformat(),
+                    'event_date': fake_now.date().isoformat()}}
+            self.sync(item('stamina_000000001', 'Stamina'))
+            self.assertEqual(self.bot.channels[1110].sent, [])  # held for its partner
+            self.sync(item('arena_0000000001', 'Arena'))
+            self.sync(item('stamina_000000001', 'Stamina'))  # Pi retry: no repeat
         finally:
-            ron.routine_chat_reminder = original
+            ron.daily_reset_day = real
+        for cid in (1110, 2220):
+            self.assertEqual(self.bot.channels[cid].sent, [
+                '**Before reset**\n• Collect your Stamina and Intel rewards\n• Use your Arena attempts'])
+            self.assertNotIn('Deadline', self.bot.channels[cid].sent[0])
+        chat = self.jobs('chat_send')
+        self.assertEqual([j['text'] for j in chat],
+                         ['@all Before reset: collect your Stamina and Intel, and use your Arena attempts.'])
+        self.assertTrue(ron.CHAT_TEXT.fullmatch(chat[0]['text']))
+        self.assertEqual(chat[0]['expires_utc'], reset.isoformat())
+        # restart: nothing posts again
+        self.cog = ron.RonBurgundyCog(self.bot)
+        run(self.cog._daily_reset_tick(fake_now + timedelta(minutes=1)))
+        self.assertEqual(len(self.bot.channels[1110].sent), 1)
         self.assertEqual(len(self.jobs('chat_send')), 1)
+
+    def test_lone_stamina_posts_after_the_hold_and_late_arena_posts_alone(self):
+        fake_now = datetime.now(timezone.utc).replace(hour=23, minute=40, second=0, microsecond=0)
+        reset = fake_now.replace(hour=0, minute=0) + timedelta(days=1)
+        real = ron.daily_reset_day
+        ron.daily_reset_day = lambda kind, data, now=None: real(kind, data, fake_now)
+        def item(ident, title):
+            return {'id': ident, 'kind': 'notification', 'data': {
+                'title': title, 'rule_source': 'daily routine', 'action_required': True,
+                'summary': 'x\nThe Frostdragon Tyrant store closes soon - finalise purchases.',
+                'deadline_utc': reset.isoformat()}}
+        try:
+            self.sync(item('stamina_000000002', 'Stamina'))
+            for gid in (111, 222):  # the hold is measured on the fake clock
+                b = self.cog._read(gid)
+                for group in b['daily_reset'].values():
+                    group['first_utc'] = fake_now.isoformat()
+                self.cog._save(b, gid)
+            run(self.cog._daily_reset_tick(fake_now + timedelta(seconds=60)))
+            self.assertEqual(self.bot.channels[1110].sent, [])
+            run(self.cog._daily_reset_tick(fake_now + timedelta(seconds=130)))
+            self.assertEqual(self.bot.channels[1110].sent, [
+                '**Before reset**\n• Collect your Stamina and Intel rewards\n'
+                '• The Frostdragon Tyrant store closes soon - finalise purchases.'])
+            self.sync(item('arena_0000000002', 'Arena'))
+        finally:
+            ron.daily_reset_day = real
+        run(self.cog._daily_reset_tick(fake_now + timedelta(seconds=200)))
+        self.assertEqual(self.bot.channels[1110].sent[-1], '**Before reset**\n• Use your Arena attempts')
+        self.assertEqual(len(self.bot.channels[1110].sent), 2)
+        # The Pi store text is never typed into game chat
+        self.assertEqual([j['text'] for j in self.jobs('chat_send')],
+                         ['@all Before reset: collect your Stamina and Intel.'])
+
+    def test_muted_arena_is_left_out_and_not_waited_for(self):
+        for gid in (111, 222):
+            b = self.cog._read(gid)
+            b['alerts']['Arena'] = False
+            self.cog._save(b, gid)
+        fake_now = datetime.now(timezone.utc).replace(hour=23, minute=44, second=0, microsecond=0)
+        reset = fake_now.replace(hour=0, minute=0) + timedelta(days=1)
+        real = ron.daily_reset_day
+        ron.daily_reset_day = lambda kind, data, now=None: real(kind, data, fake_now)
+        try:
+            for ident, title in (('arena_0000000003', 'Arena'), ('stamina_000000003', 'Stamina')):
+                self.sync({'id': ident, 'kind': 'notification', 'data': {
+                    'title': title, 'action_required': True, 'deadline_utc': reset.isoformat()}})
+        finally:
+            ron.daily_reset_day = real
+        self.assertEqual(self.bot.channels[1110].sent, ['**Before reset**\n• Collect your Stamina and Intel rewards'])
 
     # ---- Help All control --------------------------------------------------------------
     def test_wos_chat_can_change_help_all_by_default(self):
@@ -604,10 +688,8 @@ class RemindCommandTests(RonCogTests):
         run(self.cog._tyrant_likes_tick(day.replace(hour=23, minute=45, second=10)))
         for cid in (1110, 2220):
             self.assertEqual(len(self.bot.channels[cid].sent), 1)
-            self.assertIn('Frostdragon Tyrant likes: action required', self.bot.channels[cid].sent[0])
-            self.assertIn('Day 1 of 3', self.bot.channels[cid].sent[0])
-            reset = int(datetime(2026, 10, 26, tzinfo=timezone.utc).timestamp())
-            self.assertIn(f'<t:{reset}:F>', self.bot.channels[cid].sent[0])
+            self.assertEqual(self.bot.channels[cid].sent[0],
+                             '**Before reset**\n• Like the Frostdragon Tyrant for free gems (day 1 of 3)')
         chat = [j for j in self.jobs('chat_send') if j['id'].startswith('chat_tyrantlike_')]
         self.assertEqual(len(chat), 1)  # one tablet, typed once
         self.assertTrue(ron.CHAT_TEXT.fullmatch(chat[0]['text']))
@@ -619,7 +701,7 @@ class RemindCommandTests(RonCogTests):
         self.assertEqual(len([j for j in self.jobs('chat_send') if j['id'].startswith('chat_tyrantlike_')]), 1)
         # day 3 posts; day 4 is outside the window
         run(self.cog._tyrant_likes_tick(day.replace(day=27, hour=23, minute=46)))
-        self.assertIn('Day 3 of 3', self.bot.channels[1110].sent[-1])
+        self.assertIn('(day 3 of 3)', self.bot.channels[1110].sent[-1])
         run(self.cog._tyrant_likes_tick(day.replace(day=28, hour=23, minute=46)))
         self.assertEqual(len(self.bot.channels[1110].sent), 2)
 
@@ -667,6 +749,36 @@ class RemindCommandTests(RonCogTests):
         ron.save_guild_json(111, ron.DATA, b)
         cfg = self.likes(111)
         self.assertEqual((cfg['on'], cfg['days'], cfg['hour'], cfg['minute']), (True, 3, 23, 45))
+
+
+    def test_tyrant_likes_join_the_stamina_arena_message_and_chat_is_separate(self):
+        fake_now = datetime.now(timezone.utc).replace(hour=23, minute=43, second=0, microsecond=0)
+        reset = fake_now.replace(hour=0, minute=0) + timedelta(days=1)
+        for gid in (111, 222):
+            b = self.cog._read(gid)
+            b['tyrant_likes'].update(start_date=(fake_now.date() - timedelta(days=1)).isoformat())
+            self.cog._save(b, gid)
+        self.sync({'id': 'caps_0000000001', 'kind': 'capabilities', 'data': {'chat_send_calibrated': True}})
+        real = ron.daily_reset_day
+        ron.daily_reset_day = lambda kind, data, now=None: real(kind, data, fake_now)
+        try:
+            self.sync({'id': 'stamina_000000004', 'kind': 'notification', 'data': {
+                'title': 'Stamina', 'action_required': True, 'deadline_utc': reset.isoformat()}})
+            # likes time (23:45) arrives while the Stamina message is still waiting: it joins
+            run(self.cog._tyrant_likes_tick(fake_now + timedelta(minutes=2)))
+            self.assertEqual(self.bot.channels[1110].sent, [])
+            self.sync({'id': 'arena_0000000004', 'kind': 'notification', 'data': {
+                'title': 'Arena', 'action_required': True, 'deadline_utc': reset.isoformat()}})
+        finally:
+            ron.daily_reset_day = real
+        run(self.cog._tyrant_likes_tick(fake_now + timedelta(minutes=3)))
+        for cid in (1110, 2220):
+            self.assertEqual(self.bot.channels[cid].sent, [
+                '**Before reset**\n• Collect your Stamina and Intel rewards\n• Use your Arena attempts\n'
+                '• Like the Frostdragon Tyrant for free gems (day 2 of 3)'])
+        self.assertEqual([j['text'] for j in self.jobs('chat_send')], [
+            '@all Before reset: collect your Stamina and Intel, and use your Arena attempts.',
+            'Before reset: like the Frostdragon Tyrant for free gems.'])
 
 
 if __name__ == '__main__':
