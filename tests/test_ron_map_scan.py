@@ -51,6 +51,9 @@ class FakeTablet:
     def revive(self, attempt):
         self.revived = getattr(self, 'revived', 0) + 1
 
+    def close(self):
+        self.closed = True
+
     def awake_in_game(self):
         return True
 
@@ -174,6 +177,7 @@ class ScanTests(unittest.TestCase):
         scan.do_job(hot, 'map_1', t, lambda n: None)
         self.assertEqual(hot.states[-1], ('lost', 'adb: no'))
         self.assertEqual(t.revived, 5)
+        self.assertTrue(t.closed)
 
     def test_tablet_that_drops_out_mid_scan_asks_for_recovery(self):
         t, hot = FakeTablet(), FakeHot()
@@ -198,6 +202,13 @@ class ScanTests(unittest.TestCase):
             self.assertEqual(t.serial, str(scan.STATE))
         finally:
             scan.find_adb = old
+
+    def test_finds_rons_pairing_key(self):
+        key = Path(self.tmp.name) / '.android/adbkey'
+        self.assertNotIn(str(key.resolve()), scan.pairing_keys(self.tmp.name))
+        key.parent.mkdir()
+        key.write_text('x')
+        self.assertEqual(scan.pairing_keys(self.tmp.name)[0], str(key.resolve()))
 
     def test_stop_is_obeyed(self):
         hot = FakeHot(stop_after=4)

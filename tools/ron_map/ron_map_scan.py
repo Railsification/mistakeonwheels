@@ -19,6 +19,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -30,7 +31,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.1.0'
+__version__ = '1.2.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -66,6 +67,12 @@ class Tablet:
         # adb refuses to start when it cannot write its log, so give it a folder that is ours.
         self.env = {**os.environ, 'TMPDIR': str(STATE)}
         self.env.setdefault('HOME', os.path.expanduser('~'))
+        keys = pairing_keys(self.env['HOME'])
+        if keys:
+            self.env['ADB_VENDOR_KEYS'] = ':'.join(keys)
+        self.keys = len(keys)
+        # An adb server we start is always stopped again, so Ron starts his own his own way.
+        self.ours = not server_running(self.env)
 
     def call(self, *args, timeout=30):
         cmd = [self.adb] + (['-s', self.serial] if self.serial else []) + list(args)
@@ -83,19 +90,33 @@ class Tablet:
         rows = [l.split('\t') for l in self.call('devices').decode().splitlines()[1:] if '\t' in l]
         ready = [r[0] for r in rows if r[1].strip() == 'device']
         if len(ready) != 1:
+            state = rows[0][1].strip() if rows else ''
             raise TabletError('No tablet is connected to the Pi' if not rows else
                               'More than one Android device is connected' if ready else
-                              'The tablet is ' + rows[0][1].strip())
+                              f'The tablet refused the Pi (unauthorized, {self.keys} pairing key(s) tried). It may be '
+                              'showing an Allow USB debugging box' if state == 'unauthorized' else
+                              'The tablet is ' + state)
         self.serial = ready[0]
 
     def revive(self, attempt):
         """Gentle first, firmer later. Ron's monitor is paused, so nothing else is using adb."""
-        steps = (('start-server',), ('reconnect', 'offline'), ('reconnect',), ('kill-server',), ('start-server',))
+        steps = (('kill-server',), ('start-server',), ('reconnect', 'offline'), ('reconnect',), ('kill-server',))
+        step = steps[min(attempt, len(steps) - 1)]
         try:
             self.serial = None
-            self.call(*steps[min(attempt, len(steps) - 1)])
+            self.call(*step)
+            if step[0] == 'kill-server':
+                self.ours = True     # the next one to start is ours, with every pairing key loaded
         except TabletError as e:
             say('adb revive:', e)
+
+    def close(self):
+        if self.ours:
+            try:
+                self.serial = None
+                self.call('kill-server')
+            except TabletError as e:
+                say('adb close:', e)
 
     def awake_in_game(self):
         out = self.call('shell', 'dumpsys window | grep -E "mCurrentFocus|mFocusedApp"; '
@@ -130,6 +151,35 @@ class Tablet:
                 script = pinch(dev, codes, bool(re.search(r'\b014a\b', block)))
                 out = self.call('shell', script).decode('utf-8', 'replace')
                 return 'denied' not in out.lower() and 'not permitted' not in out.lower()
+        return False
+
+
+def pairing_keys(home):
+    """Where Ron's tablet pairing is kept. adb reads the files itself; they are never copied or sent."""
+    places = [Path(home) / '.android/adbkey', Path('/root/.android/adbkey'),
+              Path('/etc/ron-burgundy/adbkey')] + sorted(Path('/home').glob('*/.android/adbkey'))
+    for base in ('/var/lib/ron-burgundy', '/etc/ron-burgundy', '/opt/ron-burgundy'):
+        for depth in ('', '*/', '*/*/', '*/*/*/'):
+            try:
+                places += sorted(Path(base).glob(depth + '.android/adbkey')) + sorted(Path(base).glob(depth + 'adbkey'))
+            except OSError:
+                pass
+    found = []
+    for p in places:
+        try:
+            if p.is_file() and os.access(p, os.R_OK) and str(p.resolve()) not in found:
+                found.append(str(p.resolve()))
+        except OSError:
+            pass
+    return found
+
+
+def server_running(env):
+    port = env.get('ANDROID_ADB_SERVER_PORT', '5037')
+    try:
+        socket.create_connection(('127.0.0.1', int(port)), timeout=2).close()
+        return True
+    except (OSError, ValueError):
         return False
 
 
@@ -536,18 +586,19 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
             note += ' The tablet refused the zoom, so it was scanned at the zoom it was on.'
         if scan.full():
             note += ' It hit the size limit before the end, so part of the map is missing.'
-        hot.status(ident, 'completed', note)
+        end = 'completed', note
     except Stopped:
-        hot.status(ident, 'failed', 'Stopped')
-    except Lost as e:
-        hot.status(ident, 'lost', str(e))
-    except TabletError as e:
-        hot.status(ident, 'lost', str(e))
+        end = 'failed', 'Stopped'
+    except (Lost, TabletError) as e:
+        end = 'lost', str(e)
     except Exception as e:
         say('scan failed:', repr(e))
-        hot.status(ident, 'failed', f'Scanner error: {type(e).__name__}')
+        end = 'failed', f'Scanner error: {type(e).__name__}'
     finally:
+        if tablet:
+            tablet.close()      # before HotBot hands the tablet back to Ron
         shutil.rmtree(folder, ignore_errors=True)
+    hot.status(ident, *end)
 
 
 def newer(text):
