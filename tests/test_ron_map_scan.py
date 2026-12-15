@@ -160,7 +160,8 @@ class ScanTests(unittest.TestCase):
         t.frozen = True
         scan.do_job(hot, 'map_1', t, lambda n: None)
         self.assertEqual(hot.states[-1][0], 'lost')
-        self.assertEqual(hot.pics, [])
+        self.assertEqual(len(hot.pics), 1)          # shows what was on the screen
+        self.assertEqual(hot.pics[0][1], (W, H))
 
     def test_screen_change_mid_scan_is_reported_lost(self):
         t, hot = FakeTablet(), FakeHot()
@@ -220,6 +221,12 @@ class ScanTests(unittest.TestCase):
                 v = t.screen()
                 rgba = np.dstack([v, np.full(v.shape[:2], 255, np.uint8)])
                 out = np.array([W, H, 1, 0], '<u4').tobytes() + rgba.tobytes()
+            elif 'motionevent' in text:
+                if deny:
+                    out, code = b'Error: Unknown command: motionevent\n', 1
+                else:
+                    down = text.split('DOWN ')[1].split()[:2]
+                    t.swipe(*map(int, down), *map(int, text.split('UP ')[1].split()[:2]), 0)
             elif text.startswith('shell input swipe'):
                 t.swipe(*map(int, text.split()[3:]))
             elif 'sendevent' in text:
@@ -264,6 +271,36 @@ class ScanTests(unittest.TestCase):
         key.parent.mkdir()
         key.write_text('x')
         self.assertEqual(scan.pairing_keys(self.tmp.name)[0], str(key.resolve()))
+
+    def test_bad_readings_are_worked_through(self):
+        """Now and then the map jumps much too far or a flash hides it; the scan still finishes."""
+        t = FakeTablet(size=(2000, 1600), seed=4)
+        real_swipe, real_screen, rnd = t.swipe, t.screen, random.Random(5)
+
+        def swipe(x1, y1, x2, y2, ms):
+            k = 3.2 if rnd.random() < .08 else 1
+            real_swipe(x1, y1, x1 + (x2 - x1) * k, y1 + (y2 - y1) * k, ms)
+
+        def screen():
+            return np.full((H, W, 3), 245, np.uint8) if rnd.random() < .05 else real_screen()
+        t.swipe, t.screen = swipe, screen
+        s = scan.Scan(t, self.tmp.name, lambda text: None, sleep=lambda n: None)
+        keep = s.keep
+
+        def spy():
+            keep()
+            s.frames[-1]['true'] = tuple(t.c)
+        s.keep = spy
+        s.run()
+        self.assertGreater(self.coverage(t, s.frames)[0], .85)
+
+    def test_still_popup_is_not_mistaken_for_the_edge(self):
+        t, hot = FakeTablet(), FakeHot()
+        real, still = t.screen, t.rng.integers(0, 255, (H, W, 3)).astype(np.uint8)
+        t.screen = lambda: still if t.swipes >= 25 else real()
+        scan.do_job(hot, 'map_1', t, lambda n: None)
+        self.assertEqual(hot.states[-1][0], 'lost', hot.states[-1])
+        self.assertIn('opened over the map', hot.states[-1][1])
 
     def test_stop_is_obeyed(self):
         hot = FakeHot(stop_after=4)

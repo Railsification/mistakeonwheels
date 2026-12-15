@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.3.0'
+__version__ = '1.4.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -53,6 +53,10 @@ class TabletError(Exception):
 class Lost(Exception):
     """The screen is not a map that scrolls, or it jumped somewhere unknown."""
 
+    def __init__(self, text, shots=()):
+        super().__init__(text)
+        self.shots = list(shots)     # (caption, picture) to show what Ron was looking at
+
 
 class Stopped(Exception):
     pass
@@ -71,6 +75,7 @@ class Tablet:
         if keys:
             self.env['ADB_VENDOR_KEYS'] = ':'.join(keys)
         self.keys = len(keys)
+        self.drag_ok = True
         # An adb server we start is always stopped again, so Ron starts his own his own way.
         self.ours = not server_running(self.env)
 
@@ -149,6 +154,17 @@ class Tablet:
         return np.asarray(Image.open(io.BytesIO(raw[at:])).convert('RGB'))
 
     def swipe(self, x1, y1, x2, y2, ms):
+        """Drag and stop before lifting, so the map does not keep gliding. Older tablets get a plain swipe."""
+        if self.drag_ok:
+            n, steps = 7, [f'input motionevent DOWN {int(x1)} {int(y1)}']
+            for i in range(1, n + 1):
+                part = i / n
+                steps.append(f'input motionevent MOVE {int(x1 + (x2 - x1) * part)} {int(y1 + (y2 - y1) * part)}')
+            steps += ['sleep 0.2', f'input motionevent MOVE {int(x2)} {int(y2)}', 'sleep 0.1',
+                      f'input motionevent UP {int(x2)} {int(y2)}']
+            if not re.search('error|unknown|usage|exception', self.ask('\n'.join(steps)), re.I):
+                return
+            self.drag_ok = False
         self.call('shell', f'input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(ms)}')
 
     def zoom_out(self):
@@ -296,11 +312,14 @@ def shift(a, b, sure=.6):
 # ---- the scan -----------------------------------------------------------------------------
 
 class Scan:
-    GOOD = .55
+    GOOD = .55          # certain on its own
+    FAIR = .35          # enough when it also moved the way it was pushed
+    BLIND = 5           # moves in a row without a reading before giving up
 
     def __init__(self, tablet, folder, report, sleep=time.sleep):
         self.t, self.folder, self.report, self.sleep = tablet, Path(folder), report, sleep
         self.frames, self.pos, self.began, self.zoomed = [], [0.0, 0.0], time.time(), True
+        self.reach, self.blind, self.unsure, self.log, self.zooms = .42, 0, False, [], 0
 
     def look(self):
         rgb = self.t.screen()
@@ -315,6 +334,7 @@ class Scan:
             if not self.t.zoom_out():
                 self.zoomed = False
                 break
+            self.zooms += 1
             self.sleep(random.uniform(1.0, 1.5))
             rgb, view = self.look()
             same = overlap(self.view, view, 0, 0)
@@ -324,34 +344,65 @@ class Scan:
         self.sleep(1)
         self.rgb, self.view = self.look()
         if not any(self.move(dx, dy) for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0))):
-            raise Lost('The screen did not scroll, so the tablet was not on the map')
+            raise Lost('The screen did not scroll, so the tablet was not on the map' + self.story(),
+                       [('What Ron was looking at', self.rgb)])
 
-    def move(self, dx, dy):
+    def story(self):
+        h, w = self.rgb.shape[:2]
+        return (f' (screen {w}x{h}, zoomed {self.zooms} times, {len(self.frames)} kept, last readings '
+                + (' '.join(self.log[-6:]) or 'none') + ')')
+
+    def read(self, want, view):
+        """How far the view really moved, or None when the reading cannot be trusted."""
+        mx, my, score = shift(self.view, view)
+        along = mx * want[0] + my * want[1]
+        size = want[0] ** 2 + want[1] ** 2
+        side = abs(mx * want[1] - my * want[0]) / size ** .5
+        self.log.append(f'{score:.2f}')
+        if score >= self.GOOD or (score >= self.FAIR and .3 * size < along < 2.2 * size and side < .25 * size ** .5):
+            return mx * 4, my * 4
+        return None
+
+    def move(self, dx, dy, probe=False):
         """Move the view one step. True if it moved, False at the edge of the map."""
         h, w = self.rgb.shape[:2]
         x0, y0, x1, y1 = crop_box(w, h)
-        for attempt in range(3):
-            fx, fy = (x1 - x0) * .42 * random.uniform(.94, 1.06), (y1 - y0) * .42 * random.uniform(.94, 1.06)
+        for attempt in range(1 if probe else 3):
+            fx, fy = (x1 - x0) * self.reach * random.uniform(.94, 1.06), (y1 - y0) * self.reach * random.uniform(.94, 1.06)
             cx = (x0 + x1) / 2 + random.uniform(-.06, .06) * w
             cy = (y0 + y1) / 2 + random.uniform(-.06, .06) * h
             self.t.swipe(cx + dx * fx / 2, cy + dy * fy / 2, cx - dx * fx / 2, cy - dy * fy / 2,
                          random.randint(750, 1050))
-            self.sleep(random.uniform(.8, 1.2))
-            rgb, view = self.look()
-            mx, my, score = shift(self.view, view)
-            if score < self.GOOD:      # a fling, a loading flash or a popup: look again before giving up
-                self.sleep(2.5)
+            want = (dx * fx / 4, dy * fy / 4)
+            for wait in (random.uniform(.8, 1.2), 1.5, 3):   # land may still be loading in
+                self.sleep(wait)
                 rgb, view = self.look()
-                mx, my, score = shift(self.view, view)
-            if score < self.GOOD:
-                if not self.relocate(rgb, view):
-                    raise Lost('The screen changed to something else during the scan')
+                moved = self.read(want, view)
+                if moved:
+                    break
+            if not moved:
+                if self.relocate(rgb, view):
+                    self.blind = 0
+                    return True
+                self.blind += 1
+                if self.blind > self.BLIND:
+                    raise Lost('Ron lost his place on the map' + self.story(),
+                               [('The last view Ron knew', self.rgb), ('What he saw next', rgb)])
+                # Keep going on the distance he pushed, in smaller steps. Neighbouring rows correct it later.
+                self.reach = max(.22, self.reach * .8)
+                self.pos = [self.pos[0] + dx * fx, self.pos[1] + dy * fy]
+                self.rgb, self.view, self.unsure = rgb, view, True
                 return True
-            self.rgb, self.view = rgb, view
-            mx, my = mx * 4, my * 4
-            self.pos = [self.pos[0] + mx, self.pos[1] + my]
-            if mx * dx * 1.0 + my * dy * 1.0 > .25 * (fx if dx else fy):
+            self.rgb, self.view, self.blind = rgb, view, 0
+            self.pos = [self.pos[0] + moved[0], self.pos[1] + moved[1]]
+            if moved[0] * dx + moved[1] * dy > .25 * (fx if dx else fy):
+                self.unsure = False
                 return True
+        if self.unsure and not probe:
+            # After a jump, "stuck" may mean a popup instead of the edge. A map still scrolls some other way.
+            if not any(self.move(a, b, True) for a, b in ((-dx, -dy), (dy, dx), (-dy, -dx))):
+                raise Lost('Something opened over the map' + self.story(), [('What Ron was looking at', self.rgb)])
+            self.unsure = False
         return False
 
     def relocate(self, rgb, view):
@@ -601,6 +652,12 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
         end = 'failed', 'Stopped'
     except (Lost, TabletError) as e:
         end = 'lost', str(e)
+        for i, (caption, rgb) in enumerate(getattr(e, 'shots', ())):
+            try:
+                img = Image.fromarray(np.ascontiguousarray(rgb))
+                hot.picture(ident, f'lost-{int(time.time())}-{i}.jpg', caption, jpeg(img))
+            except (OSError, ValueError) as bad:
+                say('could not show the screen:', bad)
     except Exception as e:
         say('scan failed:', repr(e))
         end = 'failed', f'Scanner error: {type(e).__name__}'
