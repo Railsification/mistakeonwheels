@@ -152,7 +152,8 @@ class ScanTests(unittest.TestCase):
         hot = FakeHot()
         scan.do_job(hot, 'map_1', FakeTablet(size=(1500, 1200)), lambda n: None)
         self.assertEqual(hot.states[-1][0], 'completed', hot.states[-1])
-        self.assertEqual(hot.pics[0][0], 'map-whole.jpg')
+        self.assertTrue(hot.pics[0][0].startswith('view-'))
+        self.assertIn('map-whole.jpg', [x[0] for x in hot.pics])
         self.assertTrue(all(n <= scan.IMAGE_BYTES for _, _, n in hot.pics))
 
     def test_not_on_the_map_is_reported_lost(self):
@@ -251,7 +252,8 @@ class ScanTests(unittest.TestCase):
         for focus, power in ((game, 'mWakefulness=Awake'), ('', '')):    # tablets that answer nothing still scan
             hot, calls = self.real_adb_run(focus, power)
             self.assertEqual(hot.states[-1][0], 'completed', hot.states[-1])
-            self.assertEqual(hot.pics[0][0], 'map-whole.jpg')
+            self.assertTrue(hot.pics[0][0].startswith('view-'))
+            self.assertIn('map-whole.jpg', [x[0] for x in hot.pics])
             self.assertTrue(any('sendevent' in c for c in calls))
             self.assertFalse(any('input tap' in c for c in calls))
 

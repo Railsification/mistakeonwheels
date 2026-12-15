@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.4.2'
+__version__ = '1.4.3'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -937,8 +937,8 @@ class MapScanTests(RonCogTests):
             finally:
                 await runner.cleanup()
         self.assertEqual(asyncio.run(go()), 401)
-        self.assertEqual(posted[0][1].filename, 'map-whole.jpg')
-        self.assertGreater(len(posted[0][1].fp.read()), 96 * 1024)   # bigger than the normal request limit
+        whole = next(f for _, f in posted if f and f.filename == 'map-whole.jpg')
+        self.assertGreater(len(whole.fp.read()), 96 * 1024)   # bigger than the normal request limit
         self.assertIn('Map scan finished', posted[-1][0])
 
 

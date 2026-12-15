@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.5.0'
+__version__ = '1.6.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -319,8 +319,11 @@ class Scan:
     def __init__(self, tablet, folder, report, sleep=time.sleep):
         self.t, self.folder, self.report, self.sleep = tablet, Path(folder), report, sleep
         self.frames, self.pos, self.began, self.zoomed = [], [0.0, 0.0], time.time(), True
-        self.scrolled = False
+        self.scrolled, self.told, self.doing, self.moves = False, time.time(), '', 0
         self.reach, self.blind, self.unsure, self.log, self.zooms = .42, 0, False, [], 0
+
+    def started(self, rgb):
+        pass
 
     def look(self):
         rgb = self.t.screen()
@@ -348,6 +351,7 @@ class Scan:
             raise Lost('The screen did not scroll, so the tablet was not on the map' + self.story(),
                        [('What Ron was looking at', self.rgb)])
         self.scrolled = True
+        self.started(self.rgb)
 
     def story(self):
         h, w = self.rgb.shape[:2]
@@ -367,6 +371,11 @@ class Scan:
 
     def move(self, dx, dy, probe=False):
         """Move the view one step. True if it moved, False at the edge of the map."""
+        self.moves += 1
+        if time.time() - self.told > 40:
+            self.told = time.time()
+            self.report(f'{self.doing or "Scrolling"}: {self.moves} swipes, {len(self.frames)} screenshots, '
+                        f'at {self.pos[0]:.0f},{self.pos[1]:.0f}, readings {" ".join(self.log[-3:])}')
         h, w = self.rgb.shape[:2]
         x0, y0, x1, y1 = crop_box(w, h)
         for attempt in range(1 if probe else 3):
@@ -456,7 +465,8 @@ class Scan:
     def run(self):
         """Corner first, then left and right along each row until nothing is left below."""
         self.start()
-        self.report('Finding the top of the map')
+        self.doing = 'Finding the top of the map'
+        self.report(self.doing)
         for _ in range(4):           # the map may be a diamond, so climb along its edge
             y = self.pos[1]
             self.run_to_edge(0, -1)
@@ -466,6 +476,7 @@ class Scan:
             self.run_to_edge(0, -1)
             if self.pos[1] > y - .1 * self.rgb.shape[0]:
                 break
+        self.doing = 'Photographing the map'
         self.keep()
         side = -1
         while not self.full():
@@ -619,7 +630,7 @@ def show(hot, ident, e):
     for i, (caption, rgb) in enumerate(getattr(e, 'shots', ())):
         try:
             img = Image.fromarray(np.ascontiguousarray(rgb))
-            hot.picture(ident, f'lost-{int(time.time())}-{i}.jpg', caption, jpeg(img))
+            hot.picture(ident, f'view-{int(time.time())}-{i}.jpg', caption, jpeg(img))
         except (OSError, ValueError) as bad:
             say('could not show the screen:', bad)
 
@@ -648,6 +659,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
                 sleep(8)
         for go in range(3):
             scan = Scan(tablet, folder, report, sleep)
+            scan.started = lambda rgb: show(hot, ident, Lost('', [('Starting view', rgb)]))
             try:
                 frames = scan.run()
                 break
