@@ -8,7 +8,8 @@ It waits for HotBot to offer a scan (HotBot pauses Ron's monitor first), zooms t
 out, finds a corner, then works along the map row by row. Nothing is calibrated: after
 every swipe it measures how far the picture really moved, so it knows where it is, where
 the edges are, and when something went wrong. If it is not on a scrolling map it says so,
-HotBot lets Ron's monitor bring the tablet back, and the scan starts again.
+HotBot lets Ron's monitor bring the tablet back, and the scan starts again. The same goes for
+a tablet or adb that stops answering.
 
 It only swipes and pinches. It never taps anything.
 """
@@ -29,7 +30,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.0.0'
+__version__ = '1.1.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -39,6 +40,9 @@ MAX_FRAMES = 700
 MAX_SECONDS = 90 * 60
 IMAGE_BYTES = 7_500_000
 Image.MAX_IMAGE_PIXELS = None
+
+
+STATE = Path(os.environ.get('STATE_DIRECTORY', '/var/lib/ron-map'))
 
 
 class TabletError(Exception):
@@ -59,15 +63,19 @@ class Tablet:
     def __init__(self):
         self.adb = find_adb()
         self.serial = None
+        # adb refuses to start when it cannot write its log, so give it a folder that is ours.
+        self.env = {**os.environ, 'TMPDIR': str(STATE)}
+        self.env.setdefault('HOME', os.path.expanduser('~'))
 
     def call(self, *args, timeout=30):
         cmd = [self.adb] + (['-s', self.serial] if self.serial else []) + list(args)
         try:
-            p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+            p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=self.env)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise TabletError(f'adb did not answer ({type(e).__name__})')
         if p.returncode:
-            raise TabletError('adb: ' + p.stderr.decode('utf-8', 'replace').strip()[:150])
+            lines = [l for l in p.stderr.decode('utf-8', 'replace').splitlines() if l.strip() and not l.startswith('*')]
+            raise TabletError('adb: ' + ' | '.join(lines)[:300])
         return p.stdout
 
     def connect(self):
@@ -79,6 +87,15 @@ class Tablet:
                               'More than one Android device is connected' if ready else
                               'The tablet is ' + rows[0][1].strip())
         self.serial = ready[0]
+
+    def revive(self, attempt):
+        """Gentle first, firmer later. Ron's monitor is paused, so nothing else is using adb."""
+        steps = (('start-server',), ('reconnect', 'offline'), ('reconnect',), ('kill-server',), ('start-server',))
+        try:
+            self.serial = None
+            self.call(*steps[min(attempt, len(steps) - 1)])
+        except TabletError as e:
+            say('adb revive:', e)
 
     def awake_in_game(self):
         out = self.call('shell', 'dumpsys window | grep -E "mCurrentFocus|mFocusedApp"; '
@@ -486,7 +503,7 @@ def say(*a):
 
 
 def do_job(hot, ident, tablet=None, sleep=time.sleep):
-    folder = Path(os.environ.get('STATE_DIRECTORY', '/var/lib/ron-map')) / 'frames'
+    folder = Path(os.environ.get('STATE_DIRECTORY', str(STATE))) / 'frames'
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
 
@@ -497,13 +514,15 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
     try:
         report('Connecting to the tablet')
         tablet = tablet or Tablet()
-        for attempt in range(3):
+        for attempt in range(6):
             try:
                 tablet.connect()
                 break
-            except TabletError:
-                if attempt == 2:
+            except TabletError as e:
+                say('connect:', e)
+                if attempt == 5:
                     raise
+                tablet.revive(attempt)
                 sleep(8)
         scan = Scan(tablet, folder, report, sleep)
         frames = scan.run()
@@ -523,7 +542,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
     except Lost as e:
         hot.status(ident, 'lost', str(e))
     except TabletError as e:
-        hot.status(ident, 'failed', str(e))
+        hot.status(ident, 'lost', str(e))
     except Exception as e:
         say('scan failed:', repr(e))
         hot.status(ident, 'failed', f'Scanner error: {type(e).__name__}')
@@ -579,6 +598,7 @@ def main():
             fault = ''
             if job:
                 do_job(hot, job['id'])
+                checked = 0.0   # a fix may be waiting on GitHub
         except (OSError, ValueError) as e:
             if str(e) != fault:
                 fault = str(e)

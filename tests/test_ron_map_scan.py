@@ -48,6 +48,9 @@ class FakeTablet:
     def connect(self):
         pass
 
+    def revive(self, attempt):
+        self.revived = getattr(self, 'revived', 0) + 1
+
     def awake_in_game(self):
         return True
 
@@ -161,6 +164,40 @@ class ScanTests(unittest.TestCase):
         t.popup_at = 30
         scan.do_job(hot, 'map_1', t, lambda n: None)
         self.assertEqual(hot.states[-1][0], 'lost')
+
+    def test_tablet_that_never_answers_asks_for_recovery(self):
+        t, hot = FakeTablet(), FakeHot()
+
+        def connect():
+            raise scan.TabletError('adb: no')
+        t.connect = connect
+        scan.do_job(hot, 'map_1', t, lambda n: None)
+        self.assertEqual(hot.states[-1], ('lost', 'adb: no'))
+        self.assertEqual(t.revived, 5)
+
+    def test_tablet_that_drops_out_mid_scan_asks_for_recovery(self):
+        t, hot = FakeTablet(), FakeHot()
+        real = t.screen
+
+        def screen():
+            if t.swipes > 20:
+                raise scan.TabletError('adb: device offline')
+            return real()
+        t.screen = screen
+        scan.do_job(hot, 'map_1', t, lambda n: None)
+        self.assertEqual(hot.states[-1][0], 'lost')
+
+    def test_adb_gets_a_writable_log_folder(self):
+        fake = Path(self.tmp.name) / 'adb'
+        fake.write_text('#!/bin/sh\necho "List of devices attached"\nprintf "%s\\tdevice\\n" "$TMPDIR"\n')
+        fake.chmod(0o755)
+        old, scan.find_adb = scan.find_adb, lambda: str(fake)
+        try:
+            t = scan.Tablet()
+            t.connect()
+            self.assertEqual(t.serial, str(scan.STATE))
+        finally:
+            scan.find_adb = old
 
     def test_stop_is_obeyed(self):
         hot = FakeHot(stop_after=4)

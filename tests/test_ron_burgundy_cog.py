@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.4.0'
+__version__ = '1.4.1'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -824,7 +824,7 @@ class MapScanTests(RonCogTests):
     def test_lost_tablet_is_recovered_by_ron_then_scanned_again(self):
         self.start(monitor=False)
         ident = self.next()['id']
-        for _ in range(2):
+        for _ in range(3):
             self.tell(ident, 'lost', 'not on the map')
             self.assertIsNone(self.next())
             self.assertTrue(self.pi_applies())      # Ron's monitor brings the map back
@@ -843,6 +843,31 @@ class MapScanTests(RonCogTests):
         self.tick(13)
         self.assertIn('stopped answering', self.sent()[-1])
         self.assertTrue(self.pi_applies())
+
+    def test_updated_scanner_retries_a_failed_scan_once(self):
+        def poll(version):
+            r = FakeRequest()
+            r.headers['User-Agent'] = 'ron-map-scan/' + version
+            return body(run(self.cog.map_next(r)))['job']
+        self.start(); self.pi_applies()
+        ident = poll('1.0.0')['id']
+        self.tell(ident, 'failed', 'adb: no')
+        self.assertTrue(self.pi_applies()); self.tick()
+        self.assertIsNone(poll('1.0.0'))             # same scanner: no endless retry
+        self.assertIsNone(poll('1.1.0'))             # queued, waiting for the monitor to let go
+        self.assertFalse(self.pi_applies())
+        self.assertEqual(poll('1.1.0')['id'], ident)
+        self.tell(ident, 'failed', 'again')
+        self.assertTrue(self.pi_applies()); self.tick()
+        self.assertIsNone(poll('1.1.0'))
+        self.assertEqual(len(self.sent()), 2)
+
+    def test_updated_scanner_leaves_a_stopped_scan_alone(self):
+        self.start(monitor=False)
+        m = self.cog._map_read(); m['state'] = 'stopped'; self.cog._map_save(m)
+        r = FakeRequest(); r.headers['User-Agent'] = 'ron-map-scan/1.1.0'
+        self.assertIsNone(body(run(self.cog.map_next(r)))['job'])
+        self.assertEqual(self.cog._map_read()['state'], 'stopped')
 
     def test_stop_and_restart_mid_scan(self):
         self.start(); self.pi_applies()

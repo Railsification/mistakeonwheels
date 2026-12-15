@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.9.0'
+__version__ = '1.9.1'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -12,6 +12,8 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 /ron chat_recent work in every configured guild, and one shared tablet job queue
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
+v1.9.1: map scan recovery also covers a tablet or adb that does not answer, a failed scan starts again
+by itself when a newer scanner arrives on the Pi, and every scan step is written to the bot log.
 v1.9.0: `!ron map` photographs the whole state map. HotBot pauses the Pi monitor, the Pi scanner
 (tools/ron_map) scrolls the map and sends the pictures, HotBot posts them where the command was used
 and puts the monitor back how it was. If the tablet is not on the map, Ron's own monitor is switched
@@ -72,7 +74,8 @@ MAP_PAUSE_LIMIT = timedelta(minutes=4)    # wait this long for the monitor to re
 MAP_RECOVER_TIME = timedelta(minutes=4)   # give Ron's own navigation this long to find the map
 MAP_QUEUE_LIMIT = timedelta(minutes=15)   # nobody collected it
 MAP_SILENT_LIMIT = timedelta(minutes=12)  # scanner went quiet
-MAP_MAX_RECOVERIES = 2
+MAP_MAX_RECOVERIES = 3
+MAP_RETRY_WINDOW = timedelta(hours=6)     # a newer scanner may retry a scan that failed this recently
 MAP_IMAGE_MAX = 8 * 1024 * 1024
 JOBS = {'calendar', 'mail', 'task_list', 'chat', 'help', 'notice', 'personal', 'chat_send'}
 # Jobs that carry their own payload and are never offered as a plain /ron check.
@@ -2191,7 +2194,8 @@ class RonBurgundyCog(commands.Cog):
    m = {'id': 'map_' + secrets.token_hex(12), 'guild_id': int(guild_id), 'channel_id': int(channel_id),
         'state': 'queued', 'detail': 'Waiting for the tablet', 'created_utc': utcnow(),
         'offered_after': utcnow(), 'restore': was_on, 'monitor_touched': False, 'recoveries': 0,
-        'posted': [], 'stop': False, 'notify': False, 'scanner_seen': m.get('scanner_seen')}
+        'posted': [], 'stop': False, 'notify': False, 'scanner_seen': m.get('scanner_seen'),
+        'scanner': m.get('scanner', 'ron-map-scan/1.0.0')}
    if was_on and not self._map_monitor(m, False):
     return 'A Monitor change is already waiting for the Pi. Try again in a minute.'
    self._map_save(m)
@@ -2209,6 +2213,21 @@ class RonBurgundyCog(commands.Cog):
     m['scanner_seen'] = utcnow()
     save_global_json(MAP_DATA, m)
    after = parsed_utc(m.get('offered_after'))
+   agent = str((request.headers or {}).get('User-Agent') or '')[:60]
+   if agent.startswith('ron-map-scan/') and agent != m.get('scanner', 'ron-map-scan/1.0.0'):
+    m['scanner'] = agent
+    failed_at = parsed_utc(m.get('created_utc'))
+    if m.get('state') == 'failed' and failed_at and now - failed_at < MAP_RETRY_WINDOW:
+     was_on = self._map_monitor_on() or bool(m.get('restore'))
+     m.update(state='queued', detail='Trying again with the updated scanner', offered_after=utcnow(),
+              restore=was_on, monitor_touched=False, recoveries=0, posted=[], stop=False, notify=False)
+     if self._map_monitor_on():
+      self._expire_everywhere()
+      self._map_monitor(m, False)
+     info('Ron map scan: retrying with ' + agent)
+     self._map_save(m)
+    else:
+     save_global_json(MAP_DATA, m)
    ready = (m.get('state') == 'queued' and not m.get('stop') and after is not None and after <= now
             and not self._map_monitor_on() and not self._active_tablet_job('monitor_control'))
    job = {'id': m['id']} if ready else None
@@ -2228,6 +2247,7 @@ class RonBurgundyCog(commands.Cog):
    if not m.get('id') or d.get('id') != m['id'] or m.get('state') not in ('queued', 'running'):
     return web.json_response({'stop': True})
    detail = str(d.get('detail') or '')[:400]
+   info(f"Ron map scan: {state} - {' '.join(detail.split())}")
    if m.get('stop'):
     if state != 'running':
      self._map_finish(m, 'stopped', 'Stopped')

@@ -44,7 +44,7 @@ Nice=5
 KillMode=process
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/opt/ron-map
+ReadWritePaths=/opt/ron-map /tmp
 PrivateTmp=false
 
 [Install]
