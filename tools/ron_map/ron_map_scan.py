@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.6.0'
+__version__ = '1.7.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -56,6 +56,10 @@ class Lost(Exception):
     def __init__(self, text, shots=()):
         super().__init__(text)
         self.shots = list(shots)     # (caption, picture) to show what Ron was looking at
+
+
+class TooClose(Lost):
+    """On the map, but zoomed in so far that the whole state cannot be photographed."""
 
 
 class Stopped(Exception):
@@ -314,12 +318,14 @@ def shift(a, b, sure=.6):
 class Scan:
     GOOD = .55          # certain on its own
     FAIR = .35          # enough when it also moved the way it was pushed
+    CLIMB = 70          # swipes allowed to find the top; a map this big needs zooming out first
     BLIND = 5           # moves in a row without a reading before giving up
 
     def __init__(self, tablet, folder, report, sleep=time.sleep):
         self.t, self.folder, self.report, self.sleep = tablet, Path(folder), report, sleep
         self.frames, self.pos, self.began, self.zoomed = [], [0.0, 0.0], time.time(), True
         self.scrolled, self.told, self.doing, self.moves = False, time.time(), '', 0
+        self.pinches = []
         self.reach, self.blind, self.unsure, self.log, self.zooms = .42, 0, False, [], 0
 
     def started(self, rgb):
@@ -334,7 +340,8 @@ class Scan:
             raise Lost('The game was not open on the tablet')
         self.report('Zooming the map out')
         self.rgb, self.view = self.look()
-        for _ in range(8):
+        still = 0
+        for _ in range(14):
             if not self.t.zoom_out():
                 self.zoomed = False
                 break
@@ -343,7 +350,9 @@ class Scan:
             rgb, view = self.look()
             same = overlap(self.view, view, 0, 0)
             self.rgb, self.view = rgb, view
-            if same > .97:
+            self.pinches.append(f'{same:.2f}')
+            still = still + 1 if same > .97 else 0
+            if still == 3:       # one pinch can miss, three in a row means it is all the way out
                 break
         self.sleep(1)
         self.rgb, self.view = self.look()
@@ -355,7 +364,8 @@ class Scan:
 
     def story(self):
         h, w = self.rgb.shape[:2]
-        return (f' (screen {w}x{h}, zoomed {self.zooms} times, {len(self.frames)} kept, last readings '
+        return (f' (screen {w}x{h}, zoom steps {" ".join(self.pinches) or "refused"}, {self.moves} swipes, '
+                f'{len(self.frames)} kept, last readings '
                 + (' '.join(self.log[-6:]) or 'none') + ')')
 
     def read(self, want, view):
@@ -453,6 +463,9 @@ class Scan:
         for _ in range(limit):
             if self.full() or not self.move(dx, dy):
                 return
+            if not self.frames and self.moves > self.CLIMB:
+                raise TooClose('The map is still zoomed in too close to photograph the whole state' + self.story(),
+                               [('This is as far out as Ron got', self.rgb)])
             if keep:
                 self.keep()
 
@@ -664,7 +677,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
                 frames = scan.run()
                 break
             except Lost as e:
-                if go == 2 or not scan.scrolled:
+                if go == 2 or not scan.scrolled or isinstance(e, TooClose):
                     raise
                 # Still in the game, so start over on the spot instead of waiting for Ron's monitor.
                 say('starting over:', e)
@@ -684,7 +697,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
     except Stopped:
         end = 'failed', 'Stopped'
     except (Lost, TabletError) as e:
-        end = 'lost', str(e)
+        end = 'failed' if isinstance(e, TooClose) else 'lost', str(e)
         show(hot, ident, e)
     except Exception as e:
         say('scan failed:', repr(e))

@@ -274,6 +274,15 @@ class ScanTests(unittest.TestCase):
         key.write_text('x')
         self.assertEqual(scan.pairing_keys(self.tmp.name)[0], str(key.resolve()))
 
+    def test_zoomed_in_map_stops_early_with_a_picture(self):
+        t, hot = FakeTablet(size=(1200, 60000), diamond=False), FakeHot()
+        t.c = [600, 59000]
+        scan.do_job(hot, 'map_1', t, lambda n: None)
+        self.assertEqual(hot.states[-1][0], 'failed')
+        self.assertIn('zoomed in too close', hot.states[-1][1])
+        self.assertEqual(len(hot.pics), 2)
+        self.assertLess(t.swipes, 80)
+
     def test_bad_readings_are_worked_through(self):
         """Now and then the map jumps much too far or a flash hides it; the scan still finishes."""
         t = FakeTablet(size=(2000, 1600), seed=4)
