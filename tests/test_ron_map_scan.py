@@ -300,7 +300,7 @@ class ScanTests(unittest.TestCase):
         t.screen = lambda: still if t.swipes >= 25 else real()
         scan.do_job(hot, 'map_1', t, lambda n: None)
         self.assertEqual(hot.states[-1][0], 'lost', hot.states[-1])
-        self.assertIn('opened over the map', hot.states[-1][1])
+        self.assertIn('did not scroll', hot.states[-1][1])   # it started over first, then asked for help
 
     def test_stop_is_obeyed(self):
         hot = FakeHot(stop_after=4)

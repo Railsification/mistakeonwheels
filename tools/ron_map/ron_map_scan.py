@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.4.0'
+__version__ = '1.5.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -319,6 +319,7 @@ class Scan:
     def __init__(self, tablet, folder, report, sleep=time.sleep):
         self.t, self.folder, self.report, self.sleep = tablet, Path(folder), report, sleep
         self.frames, self.pos, self.began, self.zoomed = [], [0.0, 0.0], time.time(), True
+        self.scrolled = False
         self.reach, self.blind, self.unsure, self.log, self.zooms = .42, 0, False, [], 0
 
     def look(self):
@@ -346,6 +347,7 @@ class Scan:
         if not any(self.move(dx, dy) for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0))):
             raise Lost('The screen did not scroll, so the tablet was not on the map' + self.story(),
                        [('What Ron was looking at', self.rgb)])
+        self.scrolled = True
 
     def story(self):
         h, w = self.rgb.shape[:2]
@@ -563,7 +565,7 @@ def ron_keys():
 
 class HotBot:
     def __init__(self):
-        self.key = None
+        self.key, self.latest = None, ''
 
     def call(self, path, data=None, kind='application/json', key=None, timeout=60):
         req = urllib.request.Request(HOTBOT + path, data=data, headers={
@@ -576,7 +578,7 @@ class HotBot:
         for key in ([self.key] if self.key else ron_keys()):
             try:
                 reply = self.call('/ron/map/next', key=key)
-                self.key = key
+                self.key, self.latest = key, str(reply.get('latest') or '')
                 return reply.get('job')
             except urllib.error.HTTPError as e:
                 if e.code != 401:
@@ -613,6 +615,15 @@ def say(*a):
     print(*a, flush=True)
 
 
+def show(hot, ident, e):
+    for i, (caption, rgb) in enumerate(getattr(e, 'shots', ())):
+        try:
+            img = Image.fromarray(np.ascontiguousarray(rgb))
+            hot.picture(ident, f'lost-{int(time.time())}-{i}.jpg', caption, jpeg(img))
+        except (OSError, ValueError) as bad:
+            say('could not show the screen:', bad)
+
+
 def do_job(hot, ident, tablet=None, sleep=time.sleep):
     folder = Path(os.environ.get('STATE_DIRECTORY', str(STATE))) / 'frames'
     shutil.rmtree(folder, ignore_errors=True)
@@ -635,8 +646,18 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
                     raise
                 tablet.revive(attempt)
                 sleep(8)
-        scan = Scan(tablet, folder, report, sleep)
-        frames = scan.run()
+        for go in range(3):
+            scan = Scan(tablet, folder, report, sleep)
+            try:
+                frames = scan.run()
+                break
+            except Lost as e:
+                if go == 2 or not scan.scrolled:
+                    raise
+                # Still in the game, so start over on the spot instead of waiting for Ron's monitor.
+                say('starting over:', e)
+                show(hot, ident, e)
+                report('Lost his place, starting over')
         sent = 0
         for name, caption, data in pictures(frames):
             report(f'Posting picture {sent + 1}')
@@ -652,12 +673,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
         end = 'failed', 'Stopped'
     except (Lost, TabletError) as e:
         end = 'lost', str(e)
-        for i, (caption, rgb) in enumerate(getattr(e, 'shots', ())):
-            try:
-                img = Image.fromarray(np.ascontiguousarray(rgb))
-                hot.picture(ident, f'lost-{int(time.time())}-{i}.jpg', caption, jpeg(img))
-            except (OSError, ValueError) as bad:
-                say('could not show the screen:', bad)
+        show(hot, ident, e)
     except Exception as e:
         say('scan failed:', repr(e))
         end = 'failed', f'Scanner error: {type(e).__name__}'
@@ -677,7 +693,7 @@ def update():
     """Pick up a newer scanner from GitHub. Ron's own updater is separate and untouched."""
     me = Path(__file__).resolve()
     try:
-        with urllib.request.urlopen(SOURCE, timeout=30) as r:
+        with urllib.request.urlopen(f'{SOURCE}?t={int(time.time())}', timeout=30) as r:
             text = r.read(400_000).decode()
         if not newer(text):
             return
@@ -714,6 +730,9 @@ def main():
         try:
             job = hot.job()
             fault = ''
+            if newer(f"__version__ = '{hot.latest}'") and time.time() - checked > 60:
+                checked = time.time()
+                update()
             if job:
                 do_job(hot, job['id'])
                 checked = 0.0   # a fix may be waiting on GitHub
@@ -721,8 +740,8 @@ def main():
             if str(e) != fault:
                 fault = str(e)
                 say('waiting for HotBot:', fault)
-            time.sleep(20)
-        time.sleep(15)
+            time.sleep(15)
+        time.sleep(5)
 
 
 if __name__ == '__main__':

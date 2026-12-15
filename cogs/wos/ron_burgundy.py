@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.9.1'
+__version__ = '1.9.2'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -12,6 +12,8 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 /ron chat_recent work in every configured guild, and one shared tablet job queue
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
+v1.9.2: map scan waits are much shorter (acts as soon as the Pi confirms a monitor switch, tells the
+scanner at once about a newer version) and `!ron map status` says what is happening now.
 v1.9.1: map scan recovery also covers a tablet or adb that does not answer, a failed scan starts again
 by itself when a newer scanner arrives on the Pi, and every scan step is written to the bot log.
 v1.9.0: `!ron map` photographs the whole state map. HotBot pauses the Pi monitor, the Pi scanner
@@ -53,6 +55,7 @@ import json
 import os
 import re
 import secrets
+from pathlib import Path
 from datetime import datetime, timezone, timedelta, date as date_cls, time as time_cls
 from typing import Any
 
@@ -71,7 +74,7 @@ DATA = 'ron_control.json'
 MAP_DATA = 'ron_map_scan.json'
 MAP_ACTIVE = ('queued', 'running', 'recovering')
 MAP_PAUSE_LIMIT = timedelta(minutes=4)    # wait this long for the monitor to report OFF
-MAP_RECOVER_TIME = timedelta(minutes=4)   # give Ron's own navigation this long to find the map
+MAP_RECOVER_TIME = timedelta(seconds=100)   # give Ron's own navigation this long to find the map
 MAP_QUEUE_LIMIT = timedelta(minutes=15)   # nobody collected it
 MAP_SILENT_LIMIT = timedelta(minutes=12)  # scanner went quiet
 MAP_MAX_RECOVERIES = 3
@@ -583,6 +586,7 @@ class RonBurgundyCog(commands.Cog):
   self._likes_task = None
   self._map_task = None
   self._map_posting = set()
+  self._map_version = None
   bind_public_cog(self, bot)
   # Mark interrupted sends uncertain; never replay them automatically.
   for guild_id in self._guild_ids():
@@ -2168,6 +2172,13 @@ class RonBurgundyCog(commands.Cog):
   return True
 
  def _map_monitor_on(self):
+  # The Pi confirms a switch within seconds but reports its full state only every couple of minutes.
+  done = [j for gid in self._guild_ids() for j in self._read(gid)['jobs']
+          if isinstance(j, dict) and j.get('kind') == 'monitor_control' and j.get('state') == 'completed']
+  last = max(done, key=lambda j: str(j.get('updated_utc') or ''), default=None)
+  at = parsed_utc(last.get('updated_utc')) if last else None
+  if at and datetime.now(timezone.utc) - at < timedelta(minutes=4):
+   return bool(last.get('enabled'))
   return bool(self._capabilities_for(self._guild_ids()).get('monitor_enabled'))
 
  def _map_finish(self, m, state, detail):
@@ -2202,6 +2213,16 @@ class RonBurgundyCog(commands.Cog):
   return ('Map scan queued. ' + ('Ron pauses his other jobs, scrolls' if was_on else 'Ron scrolls')
           + ' the whole map and posts the pictures here. `!ron map status` shows progress.')
 
+ def _map_latest(self):
+  """Version of the scanner that ships with this HotBot build."""
+  if self._map_version is None:
+   try:
+    text = (Path(__file__).resolve().parents[2] / 'tools/ron_map/ron_map_scan.py').read_text('utf-8')
+    self._map_version = re.search(r"(?m)^__version__ = '([0-9.]+)'", text).group(1)
+   except (OSError, AttributeError):
+    self._map_version = ''
+  return self._map_version
+
  async def map_next(self, request):
   """The Pi scanner asks for work. Offered only once Ron's monitor has let go of the tablet."""
   self._auth(request)
@@ -2231,7 +2252,7 @@ class RonBurgundyCog(commands.Cog):
    ready = (m.get('state') == 'queued' and not m.get('stop') and after is not None and after <= now
             and not self._map_monitor_on() and not self._active_tablet_job('monitor_control'))
    job = {'id': m['id']} if ready else None
-  return web.json_response({'job': job})
+  return web.json_response({'job': job, 'latest': self._map_latest()})
 
  async def map_status(self, request):
   self._auth(request)
@@ -2385,8 +2406,13 @@ class RonBurgundyCog(commands.Cog):
   if not await self._prefix_manager(ctx):
    return
   m = self._map_read()
-  await ctx.send(f"Map scan: **{m['state']}**. {m.get('detail', '')}" if m.get('id')
-                 else 'No map scan has been run yet.', allowed_mentions=discord.AllowedMentions.none())
+  state, detail = m.get('state'), m.get('detail', '')
+  tries = f" Last try: {detail}" if m.get('recoveries') and detail else ''
+  text = ('No map scan has been run yet.' if not m.get('id') else
+          f'Map scan: **about to start**, waiting for the tablet.{tries}' if state == 'queued' else
+          f'Map scan: **getting the tablet back to the map**, then trying again by itself.{tries}' if state == 'recovering' else
+          f'Map scan: **{state}**. {detail}')
+  await ctx.send(text, allowed_mentions=discord.AllowedMentions.none())
 
  @ron_prefix_map.command(name='stop')
  async def ron_map_stop(self, ctx: commands.Context):

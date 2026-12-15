@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.4.1'
+__version__ = '1.4.2'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -880,6 +880,15 @@ class MapScanTests(RonCogTests):
         self.tell(ident, 'failed', 'Stopped')
         self.assertEqual(self.sent(), ['**Map scan stopped.**'])
         self.assertTrue(self.pi_applies())
+
+    def test_confirmed_switch_is_enough_without_waiting_for_the_full_report(self):
+        self.start()
+        job = next(j for j in self.jobs('monitor_control') if j['state'] == 'queued')
+        self.sync({'id': 'done_map_quick1', 'kind': 'status', 'data': {'job_id': job['id'], 'status': 'completed'}})
+        self.assertIsNotNone(self.next())
+
+    def test_scanner_is_told_the_newest_version(self):
+        self.assertRegex(body(run(self.cog.map_next(FakeRequest())))['latest'], r'^\d+\.\d+\.\d+$')
 
     def test_needs_manage_server(self):
         self.caps(True); self.next()
