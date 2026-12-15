@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.3.0'
+__version__ = '1.4.0'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -763,6 +763,149 @@ class RemindCommandTests(RonCogTests):
         ron.save_guild_json(111, ron.DATA, b)
         cfg = self.likes(111)
         self.assertEqual((cfg['on'], cfg['days'], cfg['hour'], cfg['minute']), (True, 3, 23, 45))
+
+
+class MapScanTests(RonCogTests):
+    """`!ron map`: pausing, recovery, posting once, restarts and leaving the monitor as it was."""
+
+    def caps(self, on):
+        self.n = getattr(self, 'n', 0) + 1
+        self.sync({'id': f'caps_map_{self.n:07d}', 'kind': 'capabilities', 'data': {'monitor_enabled': on}})
+
+    def pi_applies(self):
+        """The Pi collects the waiting monitor switch, applies it and reports back."""
+        job = next(j for j in self.jobs('monitor_control') if j['state'] == 'queued')
+        self.n = getattr(self, 'n', 0) + 1
+        self.sync({'id': f'done_map_{self.n:07d}', 'kind': 'status', 'data': {'job_id': job['id'], 'status': 'completed'}})
+        self.caps(job['enabled'])
+        return job['enabled']
+
+    def next(self):
+        return body(run(self.cog.map_next(FakeRequest())))['job']
+
+    def tell(self, ident, state, detail=''):
+        return body(run(self.cog.map_status(FakeRequest({'id': ident, 'state': state, 'detail': detail}))))
+
+    def tick(self, minutes=0):
+        run(self.cog._map_tick(datetime.now(timezone.utc) + timedelta(minutes=minutes)))
+
+    def sent(self):
+        return self.bot.channels[2220].sent
+
+    def start(self, monitor=True):
+        self.caps(monitor)
+        self.next()
+        return run(self.cog._map_start(222, 2220))
+
+    def test_refuses_when_scanner_is_not_running(self):
+        self.assertIn('not running', run(self.cog._map_start(222, 2220)))
+        self.assertEqual(self.jobs('monitor_control'), [])
+
+    def test_waits_for_monitor_then_puts_it_back_on(self):
+        self.assertIn('queued', self.start())
+        self.assertIsNone(self.next())          # Ron still has the tablet
+        self.assertFalse(self.pi_applies())
+        ident = self.next()['id']
+        self.assertEqual(self.tell(ident, 'running', '5 screenshots taken'), {'stop': False})
+        self.assertIsNone(self.next())          # never offered twice
+        self.tell(ident, 'completed', '40 screenshots, 1 picture.')
+        self.assertEqual(self.sent(), ['**Map scan finished.** 40 screenshots, 1 picture.'])
+        self.assertTrue(self.pi_applies())
+        self.tick(); self.tick(60)
+        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual(len(self.jobs('monitor_control')), 2)
+
+    def test_monitor_that_was_off_stays_off(self):
+        self.start(monitor=False)
+        self.tell(self.next()['id'], 'completed', 'x')
+        self.tick()
+        self.assertEqual(self.jobs('monitor_control'), [])
+
+    def test_lost_tablet_is_recovered_by_ron_then_scanned_again(self):
+        self.start(monitor=False)
+        ident = self.next()['id']
+        for _ in range(2):
+            self.tell(ident, 'lost', 'not on the map')
+            self.assertIsNone(self.next())
+            self.assertTrue(self.pi_applies())      # Ron's monitor brings the map back
+            self.tick(1); self.assertIsNone(self.next())
+            self.tick(5); self.assertFalse(self.pi_applies())
+            self.assertEqual(self.next()['id'], ident)
+        self.tell(ident, 'lost', 'still not on the map')
+        self.assertIn('failed', self.sent()[-1])
+        if any(j['state'] == 'queued' for j in self.jobs('monitor_control')):
+            self.assertFalse(self.pi_applies())
+        self.assertFalse(self.cog._map_monitor_on())
+
+    def test_timeouts_never_leave_the_monitor_off(self):
+        self.start(); self.pi_applies()
+        self.tell(self.next()['id'], 'running')
+        self.tick(13)
+        self.assertIn('stopped answering', self.sent()[-1])
+        self.assertTrue(self.pi_applies())
+
+    def test_stop_and_restart_mid_scan(self):
+        self.start(); self.pi_applies()
+        ident = self.next()['id']
+        self.tell(ident, 'running')
+        self.cog = ron.RonBurgundyCog(self.bot)      # Railway restart
+        ctx = FakeCtx(222)
+        run(getattr(self.cog.ron_map_stop, 'callback', self.cog.ron_map_stop)(self.cog, ctx))
+        self.assertEqual(self.tell(ident, 'running'), {'stop': True})
+        self.tell(ident, 'failed', 'Stopped')
+        self.assertEqual(self.sent(), ['**Map scan stopped.**'])
+        self.assertTrue(self.pi_applies())
+
+    def test_needs_manage_server(self):
+        self.caps(True); self.next()
+        ctx = FakeCtx(222, manager=False)
+        ctx.channel = types.SimpleNamespace(id=2220)
+        run(getattr(self.cog.ron_prefix_map, 'callback', self.cog.ron_prefix_map)(self.cog, ctx))
+        self.assertEqual(self.jobs('monitor_control'), [])
+
+    def test_real_http_end_to_end(self):
+        try:
+            import numpy, PIL, aiohttp  # noqa: F401
+            from tests import test_ron_map_scan as sim
+        except (ImportError, unittest.SkipTest):
+            self.skipTest('numpy, Pillow and aiohttp are needed')
+        if not hasattr(aiohttp, 'ClientSession'):
+            self.skipTest('real aiohttp is needed')
+        self.start(monitor=False)
+        posted = []
+
+        async def send(text, **kw):
+            posted.append((text, kw.get('file')))
+        self.bot.channels[2220].send = send
+
+        async def go():
+            web = ron.web
+            app = web.Application(client_max_size=96 * 1024)
+            app.add_routes([web.get('/ron/map/next', self.cog.map_next), web.post('/ron/map/status', self.cog.map_status),
+                            web.post('/ron/map/image', self.cog.map_image)])
+            runner = web.AppRunner(app); await runner.setup()
+            site = web.TCPSite(runner, '127.0.0.1', 0); await site.start()
+            sim.scan.HOTBOT = f'http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}'
+            os.environ['STATE_DIRECTORY'] = self.tmp.name
+
+            def pi():
+                hot = sim.scan.HotBot()
+                hot.key = 'secret'
+                job = hot.job()
+                sim.scan.do_job(hot, job['id'], sim.FakeTablet(size=(1500, 1200)), lambda n: None)
+                hot.key = 'wrong'
+                try:
+                    hot.call('/ron/map/next')
+                except Exception as e:
+                    return getattr(e, 'code', None)
+            try:
+                return await asyncio.to_thread(pi)
+            finally:
+                await runner.cleanup()
+        self.assertEqual(asyncio.run(go()), 401)
+        self.assertEqual(posted[0][1].filename, 'map-whole.jpg')
+        self.assertGreater(len(posted[0][1].fp.read()), 96 * 1024)   # bigger than the normal request limit
+        self.assertIn('Map scan finished', posted[-1][0])
 
 
 if __name__ == '__main__':

@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.8.1'
+__version__ = '1.9.0'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -12,6 +12,10 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 /ron chat_recent work in every configured guild, and one shared tablet job queue
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
+v1.9.0: `!ron map` photographs the whole state map. HotBot pauses the Pi monitor, the Pi scanner
+(tools/ron_map) scrolls the map and sends the pictures, HotBot posts them where the command was used
+and puts the monitor back how it was. If the tablet is not on the map, Ron's own monitor is switched
+on to bring it back, then the scan starts again by itself. State survives restarts.
 v1.8.1: no waiting. HotBot posts the daily "Before reset" message on its own clock (default 23:45 UTC,
 `!ron daily time`), listing Stamina, Arena, Tyrant likes, stores closing at reset and events ending at
 reset. Pi Stamina/Arena notices are folded in, never posted separately. In WoS chat: the @all line,
@@ -42,6 +46,7 @@ v1.5.1: `!ron dashboard` and `/ron dashboard` privately give officers the Pi das
 import asyncio
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -55,11 +60,20 @@ from discord import app_commands
 from discord.ext import commands
 
 from core.command_scope import bind_public_cog
-from core.storage import (configured_guild_ids, load_guild_json,
-                          save_guild_json, primary_data_guild_id)
+from core.storage import (configured_guild_ids, load_global_json, load_guild_json,
+                          save_global_json, save_guild_json, primary_data_guild_id)
 from core.logger import info, err
 
 DATA = 'ron_control.json'
+# One tablet, so one map scan at a time for the whole bot (global, not per guild).
+MAP_DATA = 'ron_map_scan.json'
+MAP_ACTIVE = ('queued', 'running', 'recovering')
+MAP_PAUSE_LIMIT = timedelta(minutes=4)    # wait this long for the monitor to report OFF
+MAP_RECOVER_TIME = timedelta(minutes=4)   # give Ron's own navigation this long to find the map
+MAP_QUEUE_LIMIT = timedelta(minutes=15)   # nobody collected it
+MAP_SILENT_LIMIT = timedelta(minutes=12)  # scanner went quiet
+MAP_MAX_RECOVERIES = 2
+MAP_IMAGE_MAX = 8 * 1024 * 1024
 JOBS = {'calendar', 'mail', 'task_list', 'chat', 'help', 'notice', 'personal', 'chat_send'}
 # Jobs that carry their own payload and are never offered as a plain /ron check.
 CONTROL_JOBS = {'help_control', 'monitor_control'}
@@ -564,6 +578,8 @@ class RonBurgundyCog(commands.Cog):
   self._research_lock = asyncio.Lock()
   self._change = asyncio.Event()
   self._likes_task = None
+  self._map_task = None
+  self._map_posting = set()
   bind_public_cog(self, bot)
   # Mark interrupted sends uncertain; never replay them automatically.
   for guild_id in self._guild_ids():
@@ -600,6 +616,7 @@ class RonBurgundyCog(commands.Cog):
   # The like reminder needs only Discord (plus the Pi for the in-game line),
   # so it runs even when the Pi bridge is not configured.
   self._likes_task = asyncio.create_task(self._tyrant_likes_loop())
+  self._map_task = asyncio.create_task(self._map_loop())
   if not self.secret or not self._guild_ids() or not self.port:
    info('Ron bridge inactive: configure RON_BRIDGE_SECRET, guild IDs and Railway PORT')
    return
@@ -609,6 +626,9 @@ class RonBurgundyCog(commands.Cog):
    web.get('/ron/control', self.control),
    web.post('/ron/sync', self.sync),
    web.post('/ron/research', self.research),
+   web.get('/ron/map/next', self.map_next),
+   web.post('/ron/map/status', self.map_status),
+   web.post('/ron/map/image', self.map_image),
   ])
   runner = web.AppRunner(app, access_log=None)
   await runner.setup()
@@ -621,6 +641,9 @@ class RonBurgundyCog(commands.Cog):
   info('Ron bridge enabled on Railway PORT (multi-guild)')
 
  async def cog_unload(self):
+  if self._map_task:
+   self._map_task.cancel()
+   self._map_task = None
   if self._likes_task:
    self._likes_task.cancel()
    self._likes_task = None
@@ -2008,6 +2031,7 @@ class RonBurgundyCog(commands.Cog):
                 '`!ron check <calendar|mail|task|chat|help|notice>` — queue one scan\n'
                 '`!ron diagnose` — queue Chat, Task List, Mail, Calendar and Help checks\n'
                 '`!ron monitor on|off|status` — start or stop the Pi monitor\n'
+                '`!ron map` — scroll and photograph the whole state map (`status`, `stop`)\n'
                 '`!ron remind` — event reminders: daily briefing, "ends in 24 h/1 h", store reminders (`!ron remind help`)\n'
                 '`!ron daily` — the daily "Before reset" message (Stamina, Arena, likes, stores/events ending): `on|off`, `time 23:45`, `chat on|off`\n'
                 '`!ron likes` — daily "like the Frostdragon Tyrant for gems" reminder after Tyrant (15 min before reset)\n'
@@ -2119,6 +2143,242 @@ class RonBurgundyCog(commands.Cog):
   caps = self._capabilities_for(self._guild_ids())
   state = 'ON' if caps.get('monitor_enabled') else 'OFF' if 'monitor_enabled' in caps else 'unknown (the Pi has not reported yet)'
   await ctx.send(f'Pi monitor is **{state}**.')
+
+
+ # ---- whole-map scan (!ron map) ---------------------------------------------------------
+
+ def _map_read(self):
+  raw = load_global_json(MAP_DATA, {})
+  return raw if isinstance(raw, dict) else {}
+
+ def _map_save(self, m):
+  m['updated_utc'] = utcnow()
+  save_global_json(MAP_DATA, m)
+
+ def _map_monitor(self, m, enabled):
+  """Queue a monitor switch. False means another switch is still waiting."""
+  if self._active_tablet_job('monitor_control'):
+   return False
+  b = self._read(m['guild_id'])
+  self._append_monitor_job(b, enabled, 'map_scan')
+  self._save(b, m['guild_id'])
+  return True
+
+ def _map_monitor_on(self):
+  return bool(self._capabilities_for(self._guild_ids()).get('monitor_enabled'))
+
+ def _map_finish(self, m, state, detail):
+  m.update(state=state, detail=str(detail)[:400], notify=True, stop=False)
+
+ def _expire_everywhere(self):
+  for gid in self._guild_ids():
+   b = self._read(gid)
+   if expire_stale_jobs(b):
+    self._save(b, gid)
+
+ async def _map_start(self, guild_id, channel_id):
+  async with self._lock:
+   m = self._map_read()
+   if m.get('state') in MAP_ACTIVE:
+    return 'A map scan is already going. `!ron map status` shows progress.'
+   if m.get('restore') or m.get('monitor_touched'):
+    return 'Ron is still putting his monitor back from the last scan. Try again in a minute.'
+   scanner = parsed_utc(m.get('scanner_seen'))
+   if scanner is None or datetime.now(timezone.utc) - scanner > timedelta(minutes=5):
+    return 'The map scanner is not running on the Pi, so nothing was queued.'
+   self._expire_everywhere()
+   was_on = self._map_monitor_on()
+   m = {'id': 'map_' + secrets.token_hex(12), 'guild_id': int(guild_id), 'channel_id': int(channel_id),
+        'state': 'queued', 'detail': 'Waiting for the tablet', 'created_utc': utcnow(),
+        'offered_after': utcnow(), 'restore': was_on, 'monitor_touched': False, 'recoveries': 0,
+        'posted': [], 'stop': False, 'notify': False, 'scanner_seen': m.get('scanner_seen')}
+   if was_on and not self._map_monitor(m, False):
+    return 'A Monitor change is already waiting for the Pi. Try again in a minute.'
+   self._map_save(m)
+  return ('Map scan queued. ' + ('Ron pauses his other jobs, scrolls' if was_on else 'Ron scrolls')
+          + ' the whole map and posts the pictures here. `!ron map status` shows progress.')
+
+ async def map_next(self, request):
+  """The Pi scanner asks for work. Offered only once Ron's monitor has let go of the tablet."""
+  self._auth(request)
+  async with self._lock:
+   m = self._map_read()
+   now = datetime.now(timezone.utc)
+   seen = parsed_utc(m.get('scanner_seen'))
+   if seen is None or (now - seen).total_seconds() > 60:
+    m['scanner_seen'] = utcnow()
+    save_global_json(MAP_DATA, m)
+   after = parsed_utc(m.get('offered_after'))
+   ready = (m.get('state') == 'queued' and not m.get('stop') and after is not None and after <= now
+            and not self._map_monitor_on() and not self._active_tablet_job('monitor_control'))
+   job = {'id': m['id']} if ready else None
+  return web.json_response({'job': job})
+
+ async def map_status(self, request):
+  self._auth(request)
+  try:
+   d = await request.json()
+  except (ValueError, TypeError):
+   raise web.HTTPBadRequest()
+  state = d.get('state') if isinstance(d, dict) else None
+  if state not in ('running', 'completed', 'failed', 'lost'):
+   raise web.HTTPBadRequest(text='Invalid state')
+  async with self._lock:
+   m = self._map_read()
+   if not m.get('id') or d.get('id') != m['id'] or m.get('state') not in ('queued', 'running'):
+    return web.json_response({'stop': True})
+   detail = str(d.get('detail') or '')[:400]
+   if m.get('stop'):
+    if state != 'running':
+     self._map_finish(m, 'stopped', 'Stopped')
+   elif state == 'running':
+    m.update(state='running', detail=detail)
+   elif state == 'lost' and m.get('recoveries', 0) < MAP_MAX_RECOVERIES:
+    # Ron's own monitor knows how to get the tablet back to the World Map.
+    m.update(state='recovering', detail=detail, recoveries=m.get('recoveries', 0) + 1,
+             phase='start', phase_utc=utcnow())
+   else:
+    self._map_finish(m, 'completed' if state == 'completed' else 'failed', detail)
+   stop = bool(m.get('stop')) or m['state'] not in MAP_ACTIVE
+   self._map_save(m)
+  await self._map_tick()
+  return web.json_response({'stop': stop})
+
+ async def map_image(self, request):
+  """One finished picture. Posted once, even when the Pi retries it."""
+  self._auth(request)
+  name = request.query.get('name', '')
+  if not re.fullmatch(r'[a-z0-9_-]{1,40}\.jpg', name):
+   raise web.HTTPBadRequest(text='Invalid name')
+  data = bytearray()
+  async for chunk in request.content.iter_chunked(65536):
+   data += chunk
+   if len(data) > MAP_IMAGE_MAX:
+    raise web.HTTPBadRequest(text='Picture too large')
+  if not data.startswith(b'\xff\xd8\xff'):
+   raise web.HTTPBadRequest(text='Not a JPEG')
+  async with self._lock:
+   m = self._map_read()
+   ident = m.get('id')
+   if not ident or request.query.get('id') != ident or m.get('state') != 'running':
+    raise web.HTTPBadRequest(text='No such scan')
+   if name in m['posted']:
+    return web.json_response({'ok': True})
+   if (ident, name) in self._map_posting:
+    raise web.HTTPServiceUnavailable(text='Still posting')
+   self._map_posting.add((ident, name))
+   gid, cid = m['guild_id'], m['channel_id']
+  try:
+   caption = re.sub(r'[^A-Za-z0-9 .,:()%-]', '', request.query.get('caption', ''))[:150]
+   if not await self._map_send(gid, cid, caption, bytes(data), name):
+    raise web.HTTPServiceUnavailable(text='Discord did not accept the picture')
+   async with self._lock:
+    m = self._map_read()
+    if m.get('id') == ident:
+     m['posted'].append(name)
+     self._map_save(m)
+  finally:
+   self._map_posting.discard((ident, name))
+  return web.json_response({'ok': True})
+
+ async def _map_send(self, gid, cid, text, data=None, name=None):
+  try:
+   channel = self.bot.get_channel(int(cid)) or await self.bot.fetch_channel(int(cid))
+   if not getattr(channel, 'guild', None) or channel.guild.id != int(gid):
+    return False
+   extra = {'file': discord.File(io.BytesIO(data), filename=name)} if data else {}
+   await channel.send(text or None, allowed_mentions=discord.AllowedMentions.none(), **extra)
+   return True
+  except (discord.Forbidden, discord.HTTPException, ValueError, TypeError) as exc:
+   err(f'Ron map scan could not post: {type(exc).__name__}')
+   return False
+
+ async def _map_tick(self, now=None):
+  """Timeouts, recovery steps, the final message and putting the monitor back."""
+  now = now or datetime.now(timezone.utc)
+  message = None
+  async with self._lock:
+   m = self._map_read()
+   if not m.get('id'):
+    return
+   before = json.dumps(m, sort_keys=True)
+   self._expire_everywhere()
+   state = m.get('state')
+   updated = parsed_utc(m.get('updated_utc')) or now
+   if state in ('queued', 'recovering') and m.get('stop'):
+    self._map_finish(m, 'stopped', 'Stopped')
+   elif state == 'queued':
+    waited = now - (parsed_utc(m.get('offered_after')) or updated)
+    if waited > MAP_PAUSE_LIMIT and self._map_monitor_on():
+     self._map_finish(m, 'failed', "Ron's monitor did not switch off, so the scan did not start.")
+    elif waited > MAP_QUEUE_LIMIT:
+     self._map_finish(m, 'failed', 'The map scanner on the Pi did not pick the job up.')
+   elif state == 'running' and now - updated > MAP_SILENT_LIMIT:
+    self._map_finish(m, 'failed', 'The map scanner on the Pi stopped answering.')
+   elif state == 'recovering' and m.get('phase') == 'start':
+    if self._map_monitor(m, True):
+     m.update(phase='navigating', phase_utc=now.isoformat(), monitor_touched=True)
+   elif state == 'recovering' and now - (parsed_utc(m.get('phase_utc')) or updated) >= MAP_RECOVER_TIME:
+    if self._map_monitor(m, False):
+     m.update(state='queued', phase='', offered_after=utcnow())
+   if m.get('state') not in MAP_ACTIVE:
+    # Leave the monitor exactly how it was before the scan.
+    if m.get('restore'):
+     if self._map_monitor(m, True):
+      m.update(restore=False, monitor_touched=False)
+    elif m.get('monitor_touched') and self._map_monitor(m, False):
+     m['monitor_touched'] = False
+   if m.get('notify'):
+    head = {'completed': '**Map scan finished.** ', 'stopped': '**Map scan stopped.**'}
+    message = (m['guild_id'], m['channel_id'],
+               head.get(m['state'], '**Map scan failed.** ') + ('' if m['state'] == 'stopped' else m['detail']))
+    m['notify'] = False  # saved first, so a restart never posts it twice
+   if json.dumps(m, sort_keys=True) != before:
+    self._map_save(m)
+  if message:
+   await self._map_send(*message)
+
+ async def _map_loop(self):
+  wait_ready = getattr(self.bot, 'wait_until_ready', None)
+  if wait_ready:
+   await wait_ready()
+  while True:
+   try:
+    await self._map_tick()
+   except asyncio.CancelledError:
+    raise
+   except Exception as exc:
+    err('Ron map scan check failed: ' + type(exc).__name__)
+   await asyncio.sleep(15)
+
+ @ron_prefix.group(name='map', invoke_without_command=True)
+ async def ron_prefix_map(self, ctx: commands.Context, extra: str = ''):
+  if not await self._prefix_manager(ctx):
+   return
+  if extra:
+   await ctx.send('Usage: `!ron map`, `!ron map status`, `!ron map stop`')
+   return
+  await ctx.send(await self._map_start(ctx.guild.id, ctx.channel.id))
+
+ @ron_prefix_map.command(name='status')
+ async def ron_map_status(self, ctx: commands.Context):
+  if not await self._prefix_manager(ctx):
+   return
+  m = self._map_read()
+  await ctx.send(f"Map scan: **{m['state']}**. {m.get('detail', '')}" if m.get('id')
+                 else 'No map scan has been run yet.', allowed_mentions=discord.AllowedMentions.none())
+
+ @ron_prefix_map.command(name='stop')
+ async def ron_map_stop(self, ctx: commands.Context):
+  if not await self._prefix_manager(ctx):
+   return
+  async with self._lock:
+   m = self._map_read()
+   active = m.get('state') in MAP_ACTIVE
+   if active:
+    m['stop'] = True
+    save_global_json(MAP_DATA, m)
+  await ctx.send('Stopping the map scan.' if active else 'No map scan is running.')
 
 
  # ---- adjustable event reminders (!ron remind ...) -------------------------------------

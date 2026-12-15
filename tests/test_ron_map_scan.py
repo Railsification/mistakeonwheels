@@ -1,0 +1,215 @@
+# tests/test_ron_map_scan.py
+"""Runs the Pi map scanner against a simulated tablet showing a diamond-shaped map.
+
+Simulated only: it does not prove behaviour on the real game or tablet.
+"""
+import importlib.util
+import io
+import json
+import random
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+try:
+    import numpy as np
+    from PIL import Image
+except ImportError:
+    raise unittest.SkipTest('numpy and Pillow are needed')
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('ron_map_scan', ROOT / 'tools/ron_map/ron_map_scan.py')
+scan = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(scan)
+
+W, H = 600, 960
+
+
+class FakeTablet:
+    """A world bigger than the screen. The view centre is kept inside a diamond, like the game."""
+
+    def __init__(self, size=(2600, 2000), diamond=True, seed=1):
+        self.rng = np.random.default_rng(seed)
+        self.rand = random.Random(seed)
+        self.size, self.diamond = size, diamond
+        ww, wh = size[0] + W, size[1] + H
+        base = self.rng.integers(90, 220, (wh // 24 + 2, ww // 24 + 2, 3)).astype(np.uint8)
+        self.world = np.asarray(Image.fromarray(base).resize((ww, wh), Image.BICUBIC)).copy()
+        for _ in range(ww * wh // 9000):
+            y, x = self.rng.integers(0, wh - 14), self.rng.integers(0, ww - 14)
+            self.world[y:y + 14, x:x + 14] = self.rng.integers(0, 255, 3)
+        self.c = [size[0] * .6, size[1] * .4]
+        self.swipes = self.zooms = 0
+        self.popup_at = None
+        self.frozen = False
+
+    def connect(self):
+        pass
+
+    def awake_in_game(self):
+        return True
+
+    def zoom_out(self):
+        self.zooms += 1
+        return True
+
+    def inside(self, x, y):
+        a, b = self.size
+        return 0 <= x <= a and 0 <= y <= b and (
+            not self.diamond or abs(x - a / 2) / (a / 2) + abs(y - b / 2) / (b / 2) <= 1)
+
+    def swipe(self, x1, y1, x2, y2, ms):
+        self.swipes += 1
+        if self.frozen:
+            return
+        fling = self.rand.uniform(.95, 1.12)   # the game never moves exactly as far as the finger
+        dx, dy = (x1 - x2) * fling, (y1 - y2) * fling
+        for _ in range(60):
+            if self.inside(self.c[0] + dx / 60, self.c[1] + dy / 60):
+                self.c = [self.c[0] + dx / 60, self.c[1] + dy / 60]
+
+    def screen(self):
+        x, y = int(self.c[0]), int(self.c[1])
+        view = self.world[y:y + H, x:x + W].copy()
+        view = np.clip(view.astype(int) + self.rng.integers(-6, 7, view.shape), 0, 255).astype(np.uint8)
+        view[:130] = 40                        # fixed game bars and a fixed button inside the map area
+        view[-200:] = 60
+        view[300:360, 470:530] = 250
+        if self.popup_at and self.swipes >= self.popup_at:
+            view[:] = self.rng.integers(0, 255, view.shape)
+        return view
+
+
+class FakeHot:
+    def __init__(self, stop_after=None):
+        self.states, self.pics, self.stop_after = [], [], stop_after
+
+    def status(self, ident, state, detail=''):
+        self.states.append((state, detail))
+        return {'stop': self.stop_after is not None and len(self.states) >= self.stop_after}
+
+    def picture(self, ident, name, caption, data):
+        self.pics.append((name, Image.open(io.BytesIO(data)).size, len(data)))
+
+
+class ScanTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        scan.os.environ['STATE_DIRECTORY'] = self.tmp.name
+        random.seed(7)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def coverage(self, t, frames):
+        """Share of reachable map area photographed, and the worst position error."""
+        x0, y0, x1, y1 = scan.crop_box(W, H)
+        step, seen, total = 40, 0, 0
+        for cy in range(0, t.size[1], step):
+            for cx in range(0, t.size[0], step):
+                if not t.inside(cx, cy):
+                    continue
+                total += 1
+                px, py = cx + W / 2, cy + (y0 + y1) / 2
+                seen += any(f['true'][0] + x0 <= px < f['true'][0] + x1 and f['true'][1] + y0 <= py < f['true'][1] + y1
+                            for f in frames)
+        ox, oy = frames[0]['true'][0] - frames[0]['x'], frames[0]['true'][1] - frames[0]['y']
+        err = max(max(abs(f['true'][0] - f['x'] - ox), abs(f['true'][1] - f['y'] - oy)) for f in frames)
+        return seen / total, err
+
+    def scan_world(self, **kw):
+        t = FakeTablet(**kw)
+        s = scan.Scan(t, self.tmp.name, lambda text: None, sleep=lambda n: None)
+        keep = s.keep
+
+        def spy():
+            keep()
+            s.frames[-1]['true'] = tuple(t.c)
+        s.keep = spy
+        s.run()
+        return t, s
+
+    def test_diamond_map_is_fully_covered(self):
+        for seed in (1, 2, 3):
+            t, s = self.scan_world(seed=seed)
+            cover, err = self.coverage(t, s.frames)
+            self.assertGreater(cover, .97, seed)
+            self.assertLess(err, 45, seed)
+
+    def test_square_map_is_fully_covered(self):
+        t, s = self.scan_world(diamond=False, size=(1800, 1500))
+        self.assertGreater(self.coverage(t, s.frames)[0], .98)
+
+    def test_job_posts_pictures(self):
+        hot = FakeHot()
+        scan.do_job(hot, 'map_1', FakeTablet(size=(1500, 1200)), lambda n: None)
+        self.assertEqual(hot.states[-1][0], 'completed', hot.states[-1])
+        self.assertEqual(hot.pics[0][0], 'map-whole.jpg')
+        self.assertTrue(all(n <= scan.IMAGE_BYTES for _, _, n in hot.pics))
+
+    def test_not_on_the_map_is_reported_lost(self):
+        t, hot = FakeTablet(), FakeHot()
+        t.frozen = True
+        scan.do_job(hot, 'map_1', t, lambda n: None)
+        self.assertEqual(hot.states[-1][0], 'lost')
+        self.assertEqual(hot.pics, [])
+
+    def test_screen_change_mid_scan_is_reported_lost(self):
+        t, hot = FakeTablet(), FakeHot()
+        t.popup_at = 30
+        scan.do_job(hot, 'map_1', t, lambda n: None)
+        self.assertEqual(hot.states[-1][0], 'lost')
+
+    def test_stop_is_obeyed(self):
+        hot = FakeHot(stop_after=4)
+        scan.do_job(hot, 'map_1', FakeTablet(), lambda n: None)
+        self.assertEqual(hot.states[-1], ('failed', 'Stopped'))
+
+    def test_big_map_gets_sections(self):
+        path = Path(self.tmp.name) / 'a.jpg'
+        Image.new('RGB', (900, 900), (10, 200, 90)).save(path)
+        frames = [{'x': i * 800, 'y': j * 800, 'w': 900, 'h': 900, 'path': path} for i in range(12) for j in range(9)]
+        names = [n for n, _, data in scan.pictures(frames) if len(data) <= scan.IMAGE_BYTES]
+        self.assertEqual(names[0], 'map-whole.jpg')
+        self.assertIn('map-r1-c1.jpg', names)
+
+    def test_version_compare(self):
+        self.assertTrue(scan.newer("__version__ = '99.0.0'"))
+        self.assertFalse(scan.newer(f"__version__ = '{scan.__version__}'"))
+        self.assertFalse(scan.newer('<html>'))
+
+    def test_finds_rons_key_and_only_uses_the_one_that_works(self):
+        seen = []
+
+        class Server(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers['Authorization'])
+                ok = self.headers['Authorization'] == 'Bearer the-real-bridge-key'
+                body = json.dumps({'job': None}).encode()
+                self.send_response(200 if ok else 401)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        srv = HTTPServer(('127.0.0.1', 0), Server)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        (Path(self.tmp.name) / 'config.json').write_text(json.dumps(
+            {'dashboard_token': 'do-not-send-this-one', 'hotbot': {'bridge_secret': 'the-real-bridge-key'}}))
+        old = scan.HOTBOT, scan.CONFIG_DIR
+        scan.HOTBOT, scan.CONFIG_DIR = f'http://127.0.0.1:{srv.server_port}', Path(self.tmp.name)
+        try:
+            hot = scan.HotBot()
+            self.assertIsNone(hot.job())
+            self.assertEqual(hot.key, 'the-real-bridge-key')
+            self.assertNotIn('Bearer do-not-send-this-one', seen)
+        finally:
+            scan.HOTBOT, scan.CONFIG_DIR = old
+            srv.shutdown()
+
+
+if __name__ == '__main__':
+    unittest.main()
