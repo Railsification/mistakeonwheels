@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.2.0'
+__version__ = '1.3.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -74,15 +74,19 @@ class Tablet:
         # An adb server we start is always stopped again, so Ron starts his own his own way.
         self.ours = not server_running(self.env)
 
-    def call(self, *args, timeout=30):
+    def ask(self, command):
+        """A question for the tablet. An empty or unhappy answer is still an answer, not a fault."""
+        return self.call('shell', f'{{ {command}\n}} 2>&1; echo', strict=False).decode('utf-8', 'replace')
+
+    def call(self, *args, timeout=30, strict=True):
         cmd = [self.adb] + (['-s', self.serial] if self.serial else []) + list(args)
         try:
             p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=self.env)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise TabletError(f'adb did not answer ({type(e).__name__})')
-        if p.returncode:
+        if p.returncode and (strict or re.search(rb'(?m)^(adb: |error: )', p.stderr)):
             lines = [l for l in p.stderr.decode('utf-8', 'replace').splitlines() if l.strip() and not l.startswith('*')]
-            raise TabletError('adb: ' + ' | '.join(lines)[:300])
+            raise TabletError('adb: ' + (' | '.join(lines)[:300] or f'{args[0]} failed ({p.returncode})'))
         return p.stdout
 
     def connect(self):
@@ -119,9 +123,16 @@ class Tablet:
                 say('adb close:', e)
 
     def awake_in_game(self):
-        out = self.call('shell', 'dumpsys window | grep -E "mCurrentFocus|mFocusedApp"; '
-                                 'dumpsys power | grep -E "mWakefulness="').decode('utf-8', 'replace')
-        return GAME in out and 'Asleep' not in out
+        """Only says no when the tablet clearly shows something else. The scroll test decides the rest."""
+        self.ask('input keyevent 224')       # wake; does nothing when the screen is already on
+        power = self.ask('dumpsys power | grep -E "mWakefulness=|Display Power: state="')
+        if re.search(r'Asleep|Dozing|state=OFF', power):
+            return False
+        front = self.ask('dumpsys activity activities | grep -E "ResumedActivity"; '
+                         'dumpsys window | grep -E "mCurrentFocus|mFocusedApp"')
+        seen = re.findall(r'[ {]([a-z][\w]*(?:\.[\w]+)+)/', front)
+        say('in front:', ', '.join(dict.fromkeys(seen)) or 'unknown')
+        return not seen or GAME in seen
 
     def screen(self):
         raw = self.call('exec-out', 'screencap')
@@ -142,15 +153,14 @@ class Tablet:
 
     def zoom_out(self):
         """Two-finger pinch about the centre. Returns False if this tablet will not allow it."""
-        info = self.call('shell', 'getevent -p 2>/dev/null').decode('utf-8', 'replace')
+        info = self.ask('getevent -p 2>/dev/null')
         for block in re.split(r'(?m)^add device \d+: ', info)[1:]:
             dev = block.split()[0]
             codes = {c: (int(a), int(b)) for c, a, b in re.findall(
                 r'\b(00[0-9a-f]{2})\s+: value -?\d+, min (-?\d+), max (-?\d+)', block)}
             if re.fullmatch(r'/dev/input/event\d+', dev) and {'002f', '0035', '0036', '0039'} <= codes.keys():
                 script = pinch(dev, codes, bool(re.search(r'\b014a\b', block)))
-                out = self.call('shell', script).decode('utf-8', 'replace')
-                return 'denied' not in out.lower() and 'not permitted' not in out.lower()
+                return not re.search('denied|not permitted|not found|no such', self.ask(script), re.I)
         return False
 
 

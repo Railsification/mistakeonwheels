@@ -203,6 +203,61 @@ class ScanTests(unittest.TestCase):
         finally:
             scan.find_adb = old
 
+    def real_adb_run(self, focus, power='mWakefulness=Awake', deny=False):
+        """The real Tablet class against a stand-in adb program with real-style output and exit codes."""
+        t, hot, calls = FakeTablet(size=(700, 600)), FakeHot(), []
+        getevent = ('add device 1: /dev/input/event3\n  events:\n    KEY (0001): 014a\n    ABS (0003): '
+                    + '\n'.join(f'{c}  : value 0, min 0, max {m}, fuzz 0' for c, m in
+                                (('002f', 9), ('0035', 599), ('0036', 959), ('0039', 65535))) + '\n')
+
+        def fake_run(cmd, **kw):
+            args = cmd[3:] if cmd[1] == '-s' else cmd[1:]
+            text, out, code, err = ' '.join(args), b'', 0, b''
+            calls.append(text)
+            if args[0] == 'devices':
+                out = b'List of devices attached\nTAB\tdevice\n\n'
+            elif 'screencap' in text:
+                v = t.screen()
+                rgba = np.dstack([v, np.full(v.shape[:2], 255, np.uint8)])
+                out = np.array([W, H, 1, 0], '<u4').tobytes() + rgba.tobytes()
+            elif text.startswith('shell input swipe'):
+                t.swipe(*map(int, text.split()[3:]))
+            elif 'sendevent' in text:
+                out, code = (b'/dev/input/event3: Permission denied\n', 1) if deny else (b'', 0)
+            elif 'getevent' in text:
+                out, code = getevent.encode(), 1
+            elif 'dumpsys power' in text:
+                out, code = power.encode(), 0 if power else 1
+            elif 'dumpsys' in text:
+                out, code = focus.encode(), 0 if focus else 1
+            return scan.subprocess.CompletedProcess(cmd, code, out, err)
+        old = scan.subprocess.run, scan.find_adb
+        scan.subprocess.run, scan.find_adb = fake_run, lambda: '/usr/bin/adb'
+        try:
+            scan.do_job(hot, 'map_1', None, lambda n: None)
+        finally:
+            scan.subprocess.run, scan.find_adb = old
+        return hot, calls
+
+    def test_whole_job_through_adb_commands(self):
+        game = '  mResumedActivity: ActivityRecord{1 u0 com.gof.global/com.unity3d.player.MyMainPlayerActivity t1}\n'
+        for focus, power in ((game, 'mWakefulness=Awake'), ('', '')):    # tablets that answer nothing still scan
+            hot, calls = self.real_adb_run(focus, power)
+            self.assertEqual(hot.states[-1][0], 'completed', hot.states[-1])
+            self.assertEqual(hot.pics[0][0], 'map-whole.jpg')
+            self.assertTrue(any('sendevent' in c for c in calls))
+            self.assertFalse(any('input tap' in c for c in calls))
+
+    def test_refused_zoom_still_scans(self):
+        hot, _ = self.real_adb_run('', deny=True)
+        self.assertEqual(hot.states[-1][0], 'completed')
+        self.assertIn('refused the zoom', hot.states[-1][1])
+
+    def test_other_app_or_sleeping_tablet_asks_for_recovery(self):
+        home = 'mCurrentFocus=Window{1 u0 com.sec.android.app.launcher/com.sec.Launcher}'
+        self.assertEqual(self.real_adb_run(home)[0].states[-1][0], 'lost')
+        self.assertEqual(self.real_adb_run('', 'mWakefulness=Asleep')[0].states[-1][0], 'lost')
+
     def test_finds_rons_pairing_key(self):
         key = Path(self.tmp.name) / '.android/adbkey'
         self.assertNotIn(str(key.resolve()), scan.pairing_keys(self.tmp.name))
