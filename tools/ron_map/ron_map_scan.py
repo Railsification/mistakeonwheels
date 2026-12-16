@@ -41,7 +41,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.13.0'
+__version__ = '1.13.1'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -967,6 +967,38 @@ class Scan:
                 return True
         return False
 
+    def holes(self):
+        """Places inside the state that no picture shows clear of the buttons."""
+        c = self.corners()
+        mid = c.mean(0)
+        half = np.abs(c - mid).max(0)
+        w, h = self.frames[0]['w'], self.frames[0]['h']
+        xs, ys = np.arange(mid[0] - half[0], mid[0] + half[0], 110), np.arange(mid[1] - half[1], mid[1] + half[1], 90)
+        p = np.array([(x, y) for x in xs for y in ys if abs(x - mid[0]) / half[0] + abs(y - mid[1]) / half[1] < .97])
+        seen = np.zeros(len(p), bool)
+        for f in self.frames:
+            dx, dy = p[:, 0] - f['x'], p[:, 1] - f['y']
+            seen |= (dx > -.325 * w) & (dx < .3375 * w) & (dy > -.5 * h) & (dy < .38 * h)
+        return p[~seen]
+
+    def patch_up(self):
+        """Go back for anything that was missed."""
+        self.doing, tried = 'Filling the gaps', []
+        for _ in range(60):
+            left = self.holes()
+            if tried and len(left):
+                left = left[[min(np.abs(q - t).max() for t in tried) > 100 for q in left]]
+            if not len(left) or self.full():
+                break
+            q = left[np.abs(left - self.pos).sum(1).argmin()]
+            # aim so the gap sits in the middle of the clear part, on the side still missing
+            near = left[(np.abs(left[:, 0] - q[0]) < 300) & (np.abs(left[:, 1] - q[1]) < 420)].mean(0)
+            tried.append(q)
+            self.go(float(near[0]), float(near[1]))
+            self.keep()
+        left = self.holes()
+        self.report(f'Gaps checked: {len(tried)} visits, {len(left)} spots still missing')
+
     def settle(self):
         """Final positions: every picture's mini-map reading and every match with its neighbours, all at once."""
         fs = self.frames
@@ -975,11 +1007,14 @@ class Scan:
         links = []
         for i, f in enumerate(fs):
             gap = np.abs(pos[:i] - pos[i])
-            near = [j for j in np.argsort(gap.sum(1)) if gap[j][0] < .72 * cw and gap[j][1] < .85 * ch][:6]
+            near = [j for j in np.argsort(gap.sum(1)) if gap[j][0] < .72 * cw and gap[j][1] < .85 * ch]
+            same = [j for j in near if gap[j][1] < .3 * ch][:3]          # along the row, and always some across rows
+            near = same + [j for j in near if gap[j][1] >= .3 * ch][:4]
             for j in near:
                 want = (pos[i] - pos[j]) / 4
                 mx, my, score = shift(fs[j]['view'].astype(np.float32), f['view'].astype(np.float32), tuple(want), False)
-                if score > .5 and abs(mx - want[0]) < 30 and abs(my - want[1]) < 30:
+                if (score > .5 and max(abs(mx - want[0]), abs(my - want[1])) < 25) or (
+                        score > .65 and max(abs(mx - want[0]), abs(my - want[1])) < 60):
                     links.append((i, j, mx * 4, my * 4, score))
             if i % 40 == 39:
                 self.report(f'Matching up the pictures, {i + 1} of {len(fs)}')
@@ -1001,8 +1036,8 @@ class Scan:
                     p = prior[:, k]
                     for _ in range(8):                      # links that disagree with the rest fade out
                         weigh = a[:, 4] / 9 / (1 + (r / 10) ** 2)
-                        A = np.diag(np.full(len(fs), 1 / 400.))
-                        b = prior[:, k] / 400.
+                        A = np.diag(np.full(len(fs), 1 / 2500.))
+                        b = prior[:, k] / 2500.
                         np.add.at(A, (i, i), weigh); np.add.at(A, (j, j), weigh)
                         np.add.at(A, (i, j), -weigh); np.add.at(A, (j, i), -weigh)
                         np.add.at(b, i, weigh * d[:, k]); np.add.at(b, j, -weigh * d[:, k])
@@ -1256,6 +1291,7 @@ class Scan:
             self.sweep()
             if not self.frames:
                 raise Lost('No pictures were kept' + self.story(), [('What Ron was looking at', self.rgb)])
+            self.patch_up()
             self.report(f'Matching up {len(self.frames)} pictures')
             self.settle()
             return self.frames
