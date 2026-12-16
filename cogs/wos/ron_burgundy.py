@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.9.2'
+__version__ = '1.10.0'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -12,6 +12,8 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 /ron chat_recent work in every configured guild, and one shared tablet job queue
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
+v1.10.0: a map scan ends with ONE message and one ZIP (attached when small enough, otherwise a private
+download link that works for 3 days). No pictures are posted along the way.
 v1.9.2: map scan waits are much shorter (acts as soon as the Pi confirms a monitor switch, tells the
 scanner at once about a newer version) and `!ron map status` says what is happening now.
 v1.9.1: map scan recovery also covers a tablet or adb that does not answer, a failed scan starts again
@@ -65,7 +67,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core.command_scope import bind_public_cog
-from core.storage import (configured_guild_ids, load_global_json, load_guild_json,
+from core.storage import (configured_guild_ids, global_json_path, load_global_json, load_guild_json,
                           save_global_json, save_guild_json, primary_data_guild_id)
 from core.logger import info, err
 
@@ -80,6 +82,9 @@ MAP_SILENT_LIMIT = timedelta(minutes=12)  # scanner went quiet
 MAP_MAX_RECOVERIES = 3
 MAP_RETRY_WINDOW = timedelta(hours=6)     # a newer scanner may retry a scan that failed this recently
 MAP_IMAGE_MAX = 8 * 1024 * 1024
+MAP_ZIP_MAX = 250 * 1024 * 1024           # the Railway volume is 500 MB
+MAP_ZIP_KEEP = timedelta(days=3)
+MAP_ATTACH_MAX = 9 * 1024 * 1024          # Discord's limit for a normal server is 10 MB
 JOBS = {'calendar', 'mail', 'task_list', 'chat', 'help', 'notice', 'personal', 'chat_send'}
 # Jobs that carry their own payload and are never offered as a plain /ron check.
 CONTROL_JOBS = {'help_control', 'monitor_control'}
@@ -636,6 +641,8 @@ class RonBurgundyCog(commands.Cog):
    web.get('/ron/map/next', self.map_next),
    web.post('/ron/map/status', self.map_status),
    web.post('/ron/map/image', self.map_image),
+   web.post('/ron/map/zip', self.map_zip),
+   web.get('/ron/map/file/{name}', self.map_file),
   ])
   runner = web.AppRunner(app, access_log=None)
   await runner.setup()
@@ -2211,7 +2218,7 @@ class RonBurgundyCog(commands.Cog):
     return 'A Monitor change is already waiting for the Pi. Try again in a minute.'
    self._map_save(m)
   return ('Map scan queued. ' + ('Ron pauses his other jobs, scrolls' if was_on else 'Ron scrolls')
-          + ' the whole map and posts the pictures here. `!ron map status` shows progress.')
+          + ' the whole map and sends one ZIP here at the end. `!ron map status` shows progress.')
 
  def _map_latest(self):
   """Version of the scanner that ships with this HotBot build."""
@@ -2241,7 +2248,7 @@ class RonBurgundyCog(commands.Cog):
     if m.get('state') == 'failed' and failed_at and now - failed_at < MAP_RETRY_WINDOW:
      was_on = self._map_monitor_on() or bool(m.get('restore'))
      m.update(state='queued', detail='Trying again with the updated scanner', offered_after=utcnow(),
-              restore=was_on, monitor_touched=False, recoveries=0, posted=[], stop=False, notify=False)
+              restore=was_on, monitor_touched=False, recoveries=0, posted=[], zip=None, stop=False, notify=False)
      if self._map_monitor_on():
       self._expire_everywhere()
       self._map_monitor(m, False)
@@ -2308,11 +2315,8 @@ class RonBurgundyCog(commands.Cog):
    if (ident, name) in self._map_posting:
     raise web.HTTPServiceUnavailable(text='Still posting')
    self._map_posting.add((ident, name))
-   gid, cid = m['guild_id'], m['channel_id']
   try:
-   caption = re.sub(r'[^A-Za-z0-9 .,:()%-]', '', request.query.get('caption', ''))[:150]
-   if not await self._map_send(gid, cid, caption, bytes(data), name):
-    raise web.HTTPServiceUnavailable(text='Discord did not accept the picture')
+   # Pictures are no longer posted one by one; only older scanners still send them.
    async with self._lock:
     m = self._map_read()
     if m.get('id') == ident:
@@ -2321,6 +2325,64 @@ class RonBurgundyCog(commands.Cog):
   finally:
    self._map_posting.discard((ident, name))
   return web.json_response({'ok': True})
+
+ def _map_folder(self):
+  folder = global_json_path(MAP_DATA).parent / 'ron_map_zips'
+  folder.mkdir(parents=True, exist_ok=True)
+  return folder
+
+ def _map_tidy(self, keep=None, now=None):
+  now = (now or datetime.now(timezone.utc)).timestamp()
+  for f in self._map_folder().iterdir():
+   if f.name != keep and (keep is not None or now - f.stat().st_mtime > MAP_ZIP_KEEP.total_seconds()):
+    f.unlink(missing_ok=True)
+
+ async def map_zip(self, request):
+  """The finished ZIP, in order, one part at a time. A repeated part is harmless."""
+  self._auth(request)
+  try:
+   part, parts = int(request.query.get('part', '')), int(request.query.get('parts', ''))
+  except ValueError:
+   raise web.HTTPBadRequest(text='Invalid part')
+  data = bytearray()
+  async for chunk in request.content.iter_chunked(65536):
+   data += chunk
+   if len(data) > MAP_IMAGE_MAX:
+    raise web.HTTPBadRequest(text='Part too large')
+  if not data or not 0 <= part < parts <= 100:
+   raise web.HTTPBadRequest(text='Invalid part')
+  async with self._lock:
+   m = self._map_read()
+   if not m.get('id') or request.query.get('id') != m['id'] or m.get('state') != 'running':
+    raise web.HTTPBadRequest(text='No such scan')
+   if part == 0:
+    m['zip'] = {'name': 'map-' + secrets.token_hex(20) + '.zip', 'next': 0, 'ready': False,
+                'host': str(getattr(request, 'host', '') or '')[:200]}
+    self._map_tidy(keep=m['zip']['name'])
+   z = m.get('zip') or {}
+   if part < z.get('next', 0):
+    return web.json_response({'ok': True})
+   if part != z.get('next'):
+    raise web.HTTPBadRequest(text='Part out of order')
+   path = self._map_folder() / z['name']
+   size = path.stat().st_size if path.exists() else 0
+   if size + len(data) > MAP_ZIP_MAX:
+    raise web.HTTPBadRequest(text='ZIP too large')
+   with path.open('ab' if part else 'wb') as f:
+    f.write(data)
+   z.update(next=part + 1, ready=part + 1 == parts, size=size + len(data))
+   m['zip'] = z
+   self._map_save(m)
+  return web.json_response({'ok': True})
+
+ async def map_file(self, request):
+  """Download by its unguessable name. No listing, no other files."""
+  name = request.match_info.get('name', '')
+  path = self._map_folder() / name
+  if not re.fullmatch(r'map-[0-9a-f]{40}\.zip', name) or not path.is_file():
+   raise web.HTTPNotFound()
+  return web.FileResponse(path, headers={'Content-Disposition': 'attachment; filename="ron-map.zip"',
+                                         'Content-Type': 'application/zip', 'Cache-Control': 'private, no-store'})
 
  async def _map_send(self, gid, cid, text, data=None, name=None):
   try:
@@ -2373,11 +2435,26 @@ class RonBurgundyCog(commands.Cog):
     head = {'completed': '**Map scan finished.** ', 'stopped': '**Map scan stopped.**'}
     message = (m['guild_id'], m['channel_id'],
                head.get(m['state'], '**Map scan failed.** ') + ('' if m['state'] == 'stopped' else m['detail']))
+    z = m.get('zip') or {}
+    if z.get('ready') and m['state'] != 'stopped':
+     message += (z,)
     m['notify'] = False  # saved first, so a restart never posts it twice
    if json.dumps(m, sort_keys=True) != before:
     self._map_save(m)
   if message:
-   await self._map_send(*message)
+   await self._map_report(*message)
+  self._map_tidy(now=now)
+
+ async def _map_report(self, gid, cid, text, z=None):
+  """The one message at the end, with the ZIP or a private link to it."""
+  path = self._map_folder() / z['name'] if z else None
+  if not path or not path.is_file():
+   return await self._map_send(gid, cid, text)
+  if path.stat().st_size <= MAP_ATTACH_MAX and await self._map_send(gid, cid, text, path.read_bytes(), 'ron-map.zip'):
+   return True
+  size = path.stat().st_size / 1024 / 1024
+  return await self._map_send(gid, cid, f"{text}\nZIP, {size:.0f} MB, works for 3 days: "
+                                        f"https://{z.get('host')}/ron/map/file/{z['name']}")
 
  async def _map_loop(self):
   wait_ready = getattr(self.bot, 'wait_until_ready', None)

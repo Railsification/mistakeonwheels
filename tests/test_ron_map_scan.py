@@ -7,9 +7,12 @@ import importlib.util
 import io
 import json
 import random
+import socket
+import struct
 import tempfile
 import threading
 import unittest
+import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -47,6 +50,9 @@ class FakeTablet:
 
     def connect(self):
         pass
+
+    def touch(self):
+        return True
 
     def revive(self, attempt):
         self.revived = getattr(self, 'revived', 0) + 1
@@ -90,14 +96,16 @@ class FakeTablet:
 
 class FakeHot:
     def __init__(self, stop_after=None):
-        self.states, self.pics, self.stop_after = [], [], stop_after
+        self.states, self.zips, self.stop_after = [], [], stop_after
 
     def status(self, ident, state, detail=''):
         self.states.append((state, detail))
         return {'stop': self.stop_after is not None and len(self.states) >= self.stop_after}
 
-    def picture(self, ident, name, caption, data):
-        self.pics.append((name, Image.open(io.BytesIO(data)).size, len(data)))
+    def send_zip(self, ident, path):
+        with zipfile.ZipFile(path) as z:
+            assert z.testzip() is None
+            self.zips.append({n: z.read(n) for n in z.namelist()})
 
 
 class ScanTests(unittest.TestCase):
@@ -152,17 +160,22 @@ class ScanTests(unittest.TestCase):
         hot = FakeHot()
         scan.do_job(hot, 'map_1', FakeTablet(size=(1500, 1200)), lambda n: None)
         self.assertEqual(hot.states[-1][0], 'completed', hot.states[-1])
-        self.assertTrue(hot.pics[0][0].startswith('view-'))
-        self.assertIn('map-whole.jpg', [x[0] for x in hot.pics])
-        self.assertTrue(all(n <= scan.IMAGE_BYTES for _, _, n in hot.pics))
+        self.assertEqual(len(hot.zips), 1)
+        z = hot.zips[0]
+        where = json.loads(z['positions.json'])
+        self.assertIn('map-whole.jpg', z)
+        self.assertTrue(any(n.startswith('what-ron-saw/') for n in z))
+        self.assertEqual({w['file'] for w in where}, {n for n in z if n.startswith('screenshots/')})
+        self.assertGreater(len(where), 3)
+        self.assertEqual(list(Path(self.tmp.name).glob('*.zip')), [])       # nothing left behind on the Pi
 
     def test_not_on_the_map_is_reported_lost(self):
         t, hot = FakeTablet(), FakeHot()
         t.frozen = True
         scan.do_job(hot, 'map_1', t, lambda n: None)
         self.assertEqual(hot.states[-1][0], 'lost')
-        self.assertEqual(len(hot.pics), 1)          # shows what was on the screen
-        self.assertEqual(hot.pics[0][1], (W, H))
+        self.assertEqual(len(hot.zips[0]), 1)       # shows what was on the screen
+        self.assertEqual(Image.open(io.BytesIO(*hot.zips[0].values())).size, (W, H))
 
     def test_screen_change_mid_scan_is_reported_lost(self):
         t, hot = FakeTablet(), FakeHot()
@@ -239,12 +252,14 @@ class ScanTests(unittest.TestCase):
             elif 'dumpsys' in text:
                 out, code = focus.encode(), 0 if focus else 1
             return scan.subprocess.CompletedProcess(cmd, code, out, err)
-        old = scan.subprocess.run, scan.find_adb
-        scan.subprocess.run, scan.find_adb = fake_run, lambda: '/usr/bin/adb'
+        def no_scrcpy(tablet):
+            raise scan.TabletError('not here')
+        old = scan.subprocess.run, scan.find_adb, scan.Fingers
+        scan.subprocess.run, scan.find_adb, scan.Fingers = fake_run, lambda: '/usr/bin/adb', no_scrcpy
         try:
             scan.do_job(hot, 'map_1', None, lambda n: None)
         finally:
-            scan.subprocess.run, scan.find_adb = old
+            scan.subprocess.run, scan.find_adb, scan.Fingers = old
         return hot, calls
 
     def test_whole_job_through_adb_commands(self):
@@ -252,8 +267,7 @@ class ScanTests(unittest.TestCase):
         for focus, power in ((game, 'mWakefulness=Awake'), ('', '')):    # tablets that answer nothing still scan
             hot, calls = self.real_adb_run(focus, power)
             self.assertEqual(hot.states[-1][0], 'completed', hot.states[-1])
-            self.assertTrue(hot.pics[0][0].startswith('view-'))
-            self.assertIn('map-whole.jpg', [x[0] for x in hot.pics])
+            self.assertIn('map-whole.jpg', hot.zips[0])
             self.assertTrue(any('sendevent' in c for c in calls))
             self.assertFalse(any('input tap' in c for c in calls))
 
@@ -267,6 +281,85 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(self.real_adb_run(home)[0].states[-1][0], 'lost')
         self.assertEqual(self.real_adb_run('', 'mWakefulness=Asleep')[0].states[-1][0], 'lost')
 
+    def test_scrcpy_touches_match_its_protocol(self):
+        """A stand-in for scrcpy's server: refuses until it is up, then decodes every touch message."""
+        srv, got, dials = socket.create_server(('127.0.0.1', 0)), bytearray(), []
+
+        def serve():
+            while True:
+                c, _ = srv.accept()
+                dials.append(1)
+                if len(dials) < 3:          # adb accepts before the tablet's side exists, then hangs up
+                    c.close()
+                    continue
+                c.sendall(b'\0')
+                while part := c.recv(4096):
+                    got.extend(part)
+                return
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+        calls = []
+
+        class T(scan.Tablet):
+            def __init__(self):
+                self.adb, self.serial, self.env, self.size, self.drag_ok, self.ours = 'x', 'TAB', {}, (1200, 1920), True, False
+                self.fingers = None
+
+            def call(self, *a, **k):
+                calls.append(a)
+                return str(srv.getsockname()[1]).encode() if a[:2] == ('forward', 'tcp:0') else b''
+
+        class Proc:
+            def poll(self): return None
+            def wait(self, timeout=None): return 0
+        jar, digest = b'jar', scan.hashlib.sha256(b'jar').hexdigest()
+        old = scan.SCRCPY, scan.STATE, scan.subprocess.Popen
+        scan.SCRCPY, scan.STATE = ('3.3.3', 'http://unused.invalid', digest), Path(self.tmp.name)
+        scan.subprocess.Popen = lambda cmd, **k: calls.append(tuple(cmd)) or Proc()
+        (scan.STATE / 'scrcpy-server-3.3.3').write_bytes(jar)
+        try:
+            t = T()
+            self.assertTrue(t.touch())
+            self.assertTrue(t.zoom_out())
+            t.swipe(600, 1000, 600, 400, 0)
+            t.close()
+            worker.join(5)
+        finally:
+            scan.SCRCPY, scan.STATE, scan.subprocess.Popen = old
+        self.assertEqual(len(got) % 32, 0)
+        msgs = [struct.unpack('>BBqiiHHHii', got[i:i + 32]) for i in range(0, len(got), 32)]
+        self.assertTrue(all(m[0] == 2 and m[5:7] == (1200, 1920) and 0 <= m[3] < 1200 and 0 <= m[4] < 1920 for m in msgs))
+        down = {}
+        most, gaps = 0, []
+        for _, action, finger, x, y, *_ in msgs:
+            if action == 0:
+                self.assertNotIn(finger, down)
+                down[finger] = (x, y)
+            elif action == 2:
+                self.assertIn(finger, down)
+                down[finger] = (x, y)
+            else:
+                down.pop(finger)
+            most = max(most, len(down))
+            if len(down) == 2:
+                gaps.append(abs(down[1][1] - down[2][1]))
+        self.assertEqual((down, most), ({}, 2))            # two fingers, and every finger lifted again
+        self.assertLess(gaps[-1], gaps[0] / 3)             # they came together, which zooms out
+        self.assertIn(('forward', '--remove', f'tcp:{srv.getsockname()[1]}'), calls)
+        srv.close()
+
+    def test_wrong_scrcpy_download_is_never_used(self):
+        page = Path(self.tmp.name) / 'evil'
+        page.write_bytes(b'something else')
+        old = scan.SCRCPY, scan.STATE
+        scan.SCRCPY, scan.STATE = ('9.9.9', page.as_uri(), '00'), Path(self.tmp.name)
+        try:
+            with self.assertRaises(ValueError):
+                scan.Fingers(None)
+            self.assertFalse((scan.STATE / 'scrcpy-server-9.9.9').exists())
+        finally:
+            scan.SCRCPY, scan.STATE = old
+
     def test_finds_rons_pairing_key(self):
         key = Path(self.tmp.name) / '.android/adbkey'
         self.assertNotIn(str(key.resolve()), scan.pairing_keys(self.tmp.name))
@@ -275,13 +368,13 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(scan.pairing_keys(self.tmp.name)[0], str(key.resolve()))
 
     def test_zoomed_in_map_stops_early_with_a_picture(self):
-        t, hot = FakeTablet(size=(1200, 60000), diamond=False), FakeHot()
-        t.c = [600, 59000]
+        t, hot = FakeTablet(size=(600, 90000), diamond=False), FakeHot()
+        t.c = [300, 89000]
         scan.do_job(hot, 'map_1', t, lambda n: None)
         self.assertEqual(hot.states[-1][0], 'failed')
         self.assertIn('zoomed in too close', hot.states[-1][1])
-        self.assertEqual(len(hot.pics), 2)
-        self.assertLess(t.swipes, 80)
+        self.assertEqual(len(hot.zips[0]), 2)
+        self.assertLess(t.swipes, scan.Scan.CLIMB + 10)
 
     def test_bad_readings_are_worked_through(self):
         """Now and then the map jumps much too far or a flash hides it; the scan still finishes."""

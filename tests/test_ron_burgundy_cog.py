@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.4.3'
+__version__ = '1.5.0'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -890,6 +890,21 @@ class MapScanTests(RonCogTests):
     def test_scanner_is_told_the_newest_version(self):
         self.assertRegex(body(run(self.cog.map_next(FakeRequest())))['latest'], r'^\d+\.\d+\.\d+$')
 
+    def test_big_zip_becomes_a_private_link_and_expires(self):
+        self.start(monitor=False)
+        ident = self.next()['id']
+        self.tell(ident, 'running')
+        folder = self.cog._map_folder()
+        name = 'map-' + 'a' * 40 + '.zip'
+        (folder / name).write_bytes(b'z' * (ron.MAP_ATTACH_MAX + 1))
+        m = self.cog._map_read()
+        m['zip'] = {'name': name, 'ready': True, 'host': 'bot.example'}
+        self.cog._map_save(m)
+        self.tell(ident, 'completed', 'x')
+        self.assertIn(f'https://bot.example/ron/map/file/{name}', self.sent()[-1])
+        self.tick(60 * 24 * 2); self.assertTrue((folder / name).exists())
+        self.tick(60 * 24 * 4); self.assertFalse((folder / name).exists())
+
     def test_needs_manage_server(self):
         self.caps(True); self.next()
         ctx = FakeCtx(222, manager=False)
@@ -916,9 +931,10 @@ class MapScanTests(RonCogTests):
             web = ron.web
             app = web.Application(client_max_size=96 * 1024)
             app.add_routes([web.get('/ron/map/next', self.cog.map_next), web.post('/ron/map/status', self.cog.map_status),
-                            web.post('/ron/map/image', self.cog.map_image)])
+                            web.post('/ron/map/zip', self.cog.map_zip), web.get('/ron/map/file/{name}', self.cog.map_file)])
             runner = web.AppRunner(app); await runner.setup()
             site = web.TCPSite(runner, '127.0.0.1', 0); await site.start()
+            sim.scan.ZIP_PART = 200_000                       # many parts
             sim.scan.HOTBOT = f'http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}'
             os.environ['STATE_DIRECTORY'] = self.tmp.name
 
@@ -927,6 +943,15 @@ class MapScanTests(RonCogTests):
                 hot.key = 'secret'
                 job = hot.job()
                 sim.scan.do_job(hot, job['id'], sim.FakeTablet(size=(1500, 1200)), lambda n: None)
+                def get(path):
+                    try:
+                        with sim.scan.urllib.request.urlopen(sim.scan.HOTBOT + path) as r:
+                            return r.status
+                    except OSError as e:
+                        return getattr(e, 'code', None)
+                name = self.cog._map_read()['zip']['name']
+                self.downloads = (get('/ron/map/file/' + name), get('/ron/map/file/map-' + '0' * 40 + '.zip'),
+                                  get('/ron/map/file/..%2Fron_map_scan.json'), get('/ron/map/file/'))
                 hot.key = 'wrong'
                 try:
                     hot.call('/ron/map/next')
@@ -937,8 +962,12 @@ class MapScanTests(RonCogTests):
             finally:
                 await runner.cleanup()
         self.assertEqual(asyncio.run(go()), 401)
-        whole = next(f for _, f in posted if f and f.filename == 'map-whole.jpg')
-        self.assertGreater(len(whole.fp.read()), 96 * 1024)   # bigger than the normal request limit
+        self.assertEqual(len(posted), 1)                      # one message, nothing along the way
+        import io, zipfile
+        with zipfile.ZipFile(io.BytesIO(posted[0][1].fp.read())) as z:
+            self.assertIsNone(z.testzip())
+            self.assertIn('map-whole.jpg', z.namelist())
+        self.assertEqual(self.downloads, (200, 404, 404, 404))
         self.assertIn('Map scan finished', posted[-1][0])
 
 

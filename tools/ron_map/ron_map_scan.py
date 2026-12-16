@@ -11,8 +11,11 @@ the edges are, and when something went wrong. If it is not on a scrolling map it
 HotBot lets Ron's monitor bring the tablet back, and the scan starts again. The same goes for
 a tablet or adb that stops answering.
 
-It only swipes and pinches. It never taps anything.
+It only swipes and pinches. It never taps anything. The pictures stay on the Pi until the end, then go to
+HotBot as one ZIP. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
+that is the only way this tablet accepts two fingers, and because it is many times faster.
 """
+import hashlib
 import io
 import json
 import os
@@ -20,25 +23,30 @@ import random
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-__version__ = '1.7.0'
+__version__ = '1.8.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
 CONFIG_DIR = Path(os.environ.get('RON_CONFIG_DIR', '/etc/ron-burgundy'))
 GAME = 'com.gof.global'
-MAX_FRAMES = 700
-MAX_SECONDS = 90 * 60
+MAX_FRAMES = 1500
+MAX_SECONDS = 60 * 60
+ZIP_PART = 6 * 1024 * 1024
+SCRCPY = ('3.3.3', 'https://github.com/Genymobile/scrcpy/releases/download/v3.3.3/scrcpy-server-v3.3.3',
+          '7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0')
 IMAGE_BYTES = 7_500_000
 Image.MAX_IMAGE_PIXELS = None
 
@@ -79,7 +87,7 @@ class Tablet:
         if keys:
             self.env['ADB_VENDOR_KEYS'] = ':'.join(keys)
         self.keys = len(keys)
-        self.drag_ok = True
+        self.drag_ok, self.fingers, self.size = True, None, (1200, 1920)
         # An adb server we start is always stopped again, so Ron starts his own his own way.
         self.ours = not server_running(self.env)
 
@@ -111,6 +119,39 @@ class Tablet:
                               'The tablet is ' + state)
         self.serial = ready[0]
 
+    def touch(self):
+        """Turn on fast touches. False keeps the slow way, which still works."""
+        try:
+            self.fingers = Fingers(self)
+        except (TabletError, OSError, ValueError) as e:
+            self.fingers = None
+            say('fast touch is not available:', e)
+        return bool(self.fingers)
+
+    def finger(self, paths, seconds, hold=.07):
+        """Move one or two fingers along straight lines, stop, then lift."""
+        n = max(6, int(seconds / .016))
+        try:
+            for i, (x1, y1, _, _) in enumerate(paths):
+                self.fingers.send(0, i + 1, x1, y1, self.size)
+            for k in range(1, n + 1):
+                part = k / n
+                part = part * part * (3 - 2 * part)     # ease in and out like a hand
+                for i, (x1, y1, x2, y2) in enumerate(paths):
+                    self.fingers.send(2, i + 1, x1 + (x2 - x1) * part, y1 + (y2 - y1) * part, self.size)
+                time.sleep(seconds / n)
+            time.sleep(hold)
+            for i, (_, _, x2, y2) in enumerate(paths):
+                self.fingers.send(2, i + 1, x2, y2, self.size)
+            for i, (_, _, x2, y2) in reversed(list(enumerate(paths))):
+                self.fingers.send(1, i + 1, x2, y2, self.size)
+            return True
+        except OSError as e:
+            say('fast touch dropped out:', e)
+            self.fingers.close()
+            self.fingers = None
+            return False
+
     def revive(self, attempt):
         """Gentle first, firmer later. Ron's monitor is paused, so nothing else is using adb."""
         steps = (('kill-server',), ('start-server',), ('reconnect', 'offline'), ('reconnect',), ('kill-server',))
@@ -124,6 +165,9 @@ class Tablet:
             say('adb revive:', e)
 
     def close(self):
+        if self.fingers:
+            self.fingers.close()
+            self.fingers = None
         if self.ours:
             try:
                 self.serial = None
@@ -147,6 +191,7 @@ class Tablet:
         raw = self.call('exec-out', 'screencap')
         if len(raw) > 16:
             w, h, fmt = np.frombuffer(raw[:12], '<u4')
+            self.size = (int(w), int(h)) if w < 10000 and h < 10000 else self.size
             size = int(w) * int(h) * 4
             for head in (16, 12):
                 if fmt in (1, 2) and 0 < size == len(raw) - head:
@@ -159,6 +204,8 @@ class Tablet:
 
     def swipe(self, x1, y1, x2, y2, ms):
         """Drag and stop before lifting, so the map does not keep gliding. Older tablets get a plain swipe."""
+        if self.fingers and self.finger([(x1, y1, x2, y2)], random.uniform(.24, .34)):
+            return
         if self.drag_ok:
             n, steps = 7, [f'input motionevent DOWN {int(x1)} {int(y1)}']
             for i in range(1, n + 1):
@@ -173,6 +220,12 @@ class Tablet:
 
     def zoom_out(self):
         """Two-finger pinch about the centre. Returns False if this tablet will not allow it."""
+        if self.fingers:
+            w, h = self.size
+            x, y = w * random.uniform(.42, .46), h * random.uniform(.46, .48)
+            far, near = h * random.uniform(.15, .17), h * random.uniform(.025, .035)
+            if self.finger([(x, y - far, x + 6, y - near), (x + 4, y + far, x - 5, y + near)], .45):
+                return True
         info = self.ask('getevent -p 2>/dev/null')
         for block in re.split(r'(?m)^add device \d+: ', info)[1:]:
             dev = block.split()[0]
@@ -182,6 +235,70 @@ class Tablet:
                 script = pinch(dev, codes, bool(re.search(r'\b014a\b', block)))
                 return not re.search('denied|not permitted|not found|no such', self.ask(script), re.I)
         return False
+
+
+class Fingers:
+    """scrcpy's server, used for touches only: no video, no sound, no clipboard."""
+
+    def __init__(self, tablet):
+        version, url, digest = SCRCPY
+        jar = STATE / f'scrcpy-server-{version}'
+        if not jar.is_file() or hashlib.sha256(jar.read_bytes()).hexdigest() != digest:
+            with urllib.request.urlopen(url, timeout=60) as r:
+                data = r.read(2_000_000)
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError('the scrcpy download did not match its published fingerprint')
+            jar.write_bytes(data)
+        self.t, self.sock, self.proc, self.port = tablet, None, None, None
+        name = f'{random.randint(1, 0x7fffffff):08x}'
+        try:
+            tablet.call('push', str(jar), '/data/local/tmp/ron-map-touch.jar')
+            self.port = int(tablet.call('forward', 'tcp:0', 'localabstract:scrcpy_' + name).decode().strip())
+            self.proc = subprocess.Popen(
+                [tablet.adb, '-s', tablet.serial, 'shell', 'CLASSPATH=/data/local/tmp/ron-map-touch.jar',
+                 'app_process', '/', 'com.genymobile.scrcpy.Server', version, 'scid=' + name, 'tunnel_forward=true',
+                 'video=false', 'audio=false', 'control=true', 'cleanup=false', 'clipboard_autosync=false',
+                 'send_device_meta=false'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=tablet.env)
+            end = time.time() + 12
+            while True:
+                s = socket.create_connection(('127.0.0.1', self.port), timeout=3)
+                try:
+                    if s.recv(1):           # one byte means the tablet's side is really there
+                        self.sock = s
+                        s.settimeout(5)
+                        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        break
+                except OSError:
+                    pass
+                s.close()
+                if time.time() > end or self.proc.poll() is not None:
+                    raise ValueError('the tablet did not start it')
+                time.sleep(.2)
+        except BaseException:
+            self.close()
+            raise
+
+    def send(self, action, finger, x, y, size):
+        w, h = size
+        self.sock.sendall(struct.pack('>BBqiiHHHii', 2, action, finger, min(w - 1, max(0, round(x))),
+                                      min(h - 1, max(0, round(y))), w, h, 0 if action == 1 else 0xffff, 0, 0))
+
+    def close(self):
+        if self.sock:
+            self.sock.close()
+        if self.proc:
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        if self.port:
+            try:
+                self.t.call('forward', '--remove', f'tcp:{self.port}')
+            except TabletError:
+                pass
+        self.sock = self.proc = self.port = None
 
 
 def pairing_keys(home):
@@ -278,10 +395,16 @@ def overlap(a, b, dx, dy):
     return float((pa * pb).sum()) / n if n > 1e-3 else -1.0
 
 
-def shift(a, b, sure=.6):
+def agrees(dx, dy, want):
+    """Did it move roughly the way it was pushed?"""
+    size = want[0] ** 2 + want[1] ** 2
+    along = dx * want[0] + dy * want[1]
+    return .3 * size < along < 2.2 * size and abs(dx * want[1] - dy * want[0]) < .25 * size
+
+
+def shift(a, b, want=None, thorough=True):
     """(dx, dy, score): how the view moved from a to b, in small() pixels."""
     h, w = a.shape
-    win = np.hanning(h)[:, None] * np.hanning(w)[None, :]
     best = (0, 0, overlap(a, b, 0, 0))
 
     def trial(dx, dy):
@@ -289,7 +412,11 @@ def shift(a, b, sure=.6):
         s = overlap(a, b, dx, dy)
         if s > best[2] + .01:
             best = (dx, dy, s)
-    for k in (win, 1):
+
+    def sure():
+        return best[2] >= .6 or (want and best[2] >= .4 and agrees(best[0], best[1], want))
+    win = np.hanning(h)[:, None] * np.hanning(w)[None, :]
+    for k in (1, win):
         fa, fb = np.fft.rfft2((a - a.mean()) * k), np.fft.rfft2((b - b.mean()) * k)
         cross = fa * np.conj(fb)
         corr = np.fft.irfft2(cross / (np.abs(cross) + 1e-6), (h, w))
@@ -298,18 +425,24 @@ def shift(a, b, sure=.6):
             for dy in {int(y), int(y) - h}:
                 for dx in {int(x), int(x) - w}:
                     trial(dx, dy)
+            if sure():
+                return best
             corr[max(0, y - 2):y + 3, max(0, x - 2):x + 3] = -1
-        if best[2] >= sure:
-            return best
-    # Slow and certain: try every shift at a third of the size, then sharpen the best few.
-    f = 3
+    if not thorough:
+        return best
+    # Slow and certain: try every shift much smaller, then sharpen the best few.
+    f = max(3, round(max(h, w) / 45))
     sa, sb = (v[:h // f * f, :w // f * f].reshape(h // f, f, w // f, f).mean((1, 3)) for v in (a, b))
     top = sorted(((overlap(sa, sb, dx, dy), dx, dy) for dy in range(-h * 2 // f // 3, h * 2 // f // 3 + 1)
                   for dx in range(-w * 2 // f // 3, w * 2 // f // 3 + 1)), reverse=True)[:4]
     for _, cx, cy in top:
-        for dy in range(cy * f - 3, cy * f + 4):
-            for dx in range(cx * f - 3, cx * f + 4):
+        for dy in range(cy * f - f, cy * f + f + 1, 2):
+            for dx in range(cx * f - f, cx * f + f + 1, 2):
                 trial(dx, dy)
+    cx, cy, _ = best
+    for dy in range(cy - 1, cy + 2):
+        for dx in range(cx - 1, cx + 2):
+            trial(dx, dy)
     return best
 
 
@@ -318,7 +451,7 @@ def shift(a, b, sure=.6):
 class Scan:
     GOOD = .55          # certain on its own
     FAIR = .35          # enough when it also moved the way it was pushed
-    CLIMB = 70          # swipes allowed to find the top; a map this big needs zooming out first
+    CLIMB = 150          # swipes allowed to find the top; a map this big needs zooming out first
     BLIND = 5           # moves in a row without a reading before giving up
 
     def __init__(self, tablet, folder, report, sleep=time.sleep):
@@ -326,6 +459,7 @@ class Scan:
         self.frames, self.pos, self.began, self.zoomed = [], [0.0, 0.0], time.time(), True
         self.scrolled, self.told, self.doing, self.moves = False, time.time(), '', 0
         self.pinches = []
+        self.fast = False
         self.reach, self.blind, self.unsure, self.log, self.zooms = .42, 0, False, [], 0
 
     def started(self, rgb):
@@ -340,13 +474,14 @@ class Scan:
             raise Lost('The game was not open on the tablet')
         self.report('Zooming the map out')
         self.rgb, self.view = self.look()
+        self.fast = self.t.touch()
         still = 0
         for _ in range(14):
             if not self.t.zoom_out():
                 self.zoomed = False
                 break
             self.zooms += 1
-            self.sleep(random.uniform(1.0, 1.5))
+            self.sleep(random.uniform(.6, .8))
             rgb, view = self.look()
             same = overlap(self.view, view, 0, 0)
             self.rgb, self.view = rgb, view
@@ -368,14 +503,11 @@ class Scan:
                 f'{len(self.frames)} kept, last readings '
                 + (' '.join(self.log[-6:]) or 'none') + ')')
 
-    def read(self, want, view):
+    def read(self, want, view, thorough=True):
         """How far the view really moved, or None when the reading cannot be trusted."""
-        mx, my, score = shift(self.view, view)
-        along = mx * want[0] + my * want[1]
-        size = want[0] ** 2 + want[1] ** 2
-        side = abs(mx * want[1] - my * want[0]) / size ** .5
+        mx, my, score = shift(self.view, view, want, thorough)
         self.log.append(f'{score:.2f}')
-        if score >= self.GOOD or (score >= self.FAIR and .3 * size < along < 2.2 * size and side < .25 * size ** .5):
+        if score >= self.GOOD or (score >= self.FAIR and agrees(mx, my, want)):
             return mx * 4, my * 4
         return None
 
@@ -395,10 +527,10 @@ class Scan:
             self.t.swipe(cx + dx * fx / 2, cy + dy * fy / 2, cx - dx * fx / 2, cy - dy * fy / 2,
                          random.randint(750, 1050))
             want = (dx * fx / 4, dy * fy / 4)
-            for wait in (random.uniform(.8, 1.2), 1.5, 3):   # land may still be loading in
+            for n, wait in enumerate((random.uniform(.15, .3), .5, 1.5, 3)):   # land may still be loading in
                 self.sleep(wait)
                 rgb, view = self.look()
-                moved = self.read(want, view)
+                moved = self.read(want, view, n > 0)
                 if moved:
                     break
             if not moved:
@@ -429,7 +561,7 @@ class Scan:
     def relocate(self, rgb, view):
         """Find this view among the pictures already taken."""
         for f in sorted(self.frames, key=lambda f: abs(f['x'] - self.pos[0]) + abs(f['y'] - self.pos[1]))[:12]:
-            mx, my, score = shift(f['view'], view)
+            mx, my, score = shift(f['view'].astype(np.float32), view, None, False)
             if score >= self.GOOD:
                 self.pos, self.rgb, self.view = [f['x'] + mx * 4, f['y'] + my * 4], rgb, view
                 return True
@@ -443,17 +575,18 @@ class Scan:
                 and abs(f['y'] - self.pos[1]) < (y1 - y0) * .55]
         fixes = []
         for f in sorted(near, key=lambda f: abs(f['x'] - self.pos[0]) + abs(f['y'] - self.pos[1]))[:2]:
-            mx, my, score = shift(f['view'], self.view)
+            want = ((self.pos[0] - f['x']) / 4, (self.pos[1] - f['y']) / 4)
+            mx, my, score = shift(f['view'].astype(np.float32), self.view, want if any(want) else None, False)
             at = (f['x'] + mx * 4, f['y'] + my * 4)
             if score > .75 and abs(at[0] - self.pos[0]) < 120 and abs(at[1] - self.pos[1]) < 120:
                 fixes.append(at)
         if fixes:
             self.pos = [sum(f[0] for f in fixes) / len(fixes), sum(f[1] for f in fixes) / len(fixes)]
         path = self.folder / f'{len(self.frames):04d}.jpg'
-        Image.fromarray(np.ascontiguousarray(self.rgb[y0:y1, x0:x1])).save(path, quality=88)
-        self.frames.append({'x': self.pos[0], 'y': self.pos[1], 'path': path, 'view': self.view,
+        Image.fromarray(np.ascontiguousarray(self.rgb[y0:y1, x0:x1])).save(path, quality=80)
+        self.frames.append({'x': self.pos[0], 'y': self.pos[1], 'path': path, 'view': self.view.astype(np.uint8),
                             'w': x1 - x0, 'h': y1 - y0})
-        if len(self.frames) % 5 == 1:
+        if len(self.frames) % 25 == 1:
             self.report(f'{len(self.frames)} screenshots taken')
 
     def full(self):
@@ -623,6 +756,23 @@ class HotBot:
                     return {}
                 time.sleep(wait)
 
+    def send_zip(self, ident, path):
+        size = path.stat().st_size
+        parts = max(1, -(-size // ZIP_PART))
+        with path.open('rb') as f:
+            for part in range(parts):
+                data = f.read(ZIP_PART)
+                q = urllib.parse.urlencode({'id': ident, 'part': part, 'parts': parts})
+                for wait in (3, 10, 30, 60, None):
+                    try:
+                        self.call('/ron/map/zip?' + q, data, 'application/octet-stream', timeout=180)
+                        break
+                    except (OSError, ValueError) as e:
+                        say('ZIP part not delivered:', part, e)
+                        if wait is None:
+                            raise
+                        time.sleep(wait)
+
     def picture(self, ident, name, caption, data):
         q = urllib.parse.urlencode({'id': ident, 'name': name, 'caption': caption})
         for wait in (5, 15, 45, 90, None):
@@ -639,6 +789,23 @@ def say(*a):
     print(*a, flush=True)
 
 
+def pack(frames, extras, target):
+    """Everything in one ZIP: the joined map, every screenshot, and where each one sits."""
+    with zipfile.ZipFile(target, 'w', zipfile.ZIP_STORED) as z:
+        if frames:
+            z.writestr('map-whole.jpg', next(pictures(frames))[2])
+            x0, y0 = min(f['x'] for f in frames), min(f['y'] for f in frames)
+            z.writestr('positions.json', json.dumps([
+                {'file': 'screenshots/' + f['path'].name, 'x': round(f['x'] - x0), 'y': round(f['y'] - y0),
+                 'w': f['w'], 'h': f['h']} for f in frames]))
+            for f in frames:
+                z.write(f['path'], 'screenshots/' + f['path'].name)
+        for i, (caption, rgb) in enumerate(extras):
+            name = re.sub('[^a-z0-9]+', '-', caption.lower())
+            z.writestr(f'what-ron-saw/{i + 1}-{name}.jpg', jpeg(Image.fromarray(np.ascontiguousarray(rgb))))
+    return target
+
+
 def show(hot, ident, e):
     for i, (caption, rgb) in enumerate(getattr(e, 'shots', ())):
         try:
@@ -652,6 +819,8 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
     folder = Path(os.environ.get('STATE_DIRECTORY', str(STATE))) / 'frames'
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
+    bundle, seen, frames = folder.parent / 'ron-map.zip', [], []
+    bundle.unlink(missing_ok=True)
 
     def report(text):
         say(text)
@@ -672,7 +841,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
                 sleep(8)
         for go in range(3):
             scan = Scan(tablet, folder, report, sleep)
-            scan.started = lambda rgb: show(hot, ident, Lost('', [('Starting view', rgb)]))
+            scan.started = lambda rgb: seen.append(('Starting view', rgb))
             try:
                 frames = scan.run()
                 break
@@ -681,14 +850,14 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
                     raise
                 # Still in the game, so start over on the spot instead of waiting for Ron's monitor.
                 say('starting over:', e)
-                show(hot, ident, e)
+                seen += e.shots
+                for old in folder.glob('*.jpg'):
+                    old.unlink()
                 report('Lost his place, starting over')
-        sent = 0
-        for name, caption, data in pictures(frames):
-            report(f'Posting picture {sent + 1}')
-            hot.picture(ident, name, caption, data)
-            sent += 1
-        note = f'{len(frames)} screenshots, {sent} picture{"s" if sent != 1 else ""}.'
+        took = int(time.time() - scan.began)
+        report(f'Packing {len(frames)} screenshots into a ZIP')
+        hot.send_zip(ident, pack(frames, seen, bundle))
+        note = f'{len(frames)} screenshots in {took // 60} min {took % 60} s.'
         if not scan.zoomed:
             note += ' The tablet refused the zoom, so it was scanned at the zoom it was on.'
         if scan.full():
@@ -698,7 +867,12 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
         end = 'failed', 'Stopped'
     except (Lost, TabletError) as e:
         end = 'failed' if isinstance(e, TooClose) else 'lost', str(e)
-        show(hot, ident, e)
+        seen += getattr(e, 'shots', [])
+        if seen:
+            try:
+                hot.send_zip(ident, pack([], seen, bundle))
+            except (OSError, ValueError) as bad:
+                say('could not send what Ron saw:', bad)
     except Exception as e:
         say('scan failed:', repr(e))
         end = 'failed', f'Scanner error: {type(e).__name__}'
@@ -706,6 +880,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
         if tablet:
             tablet.close()      # before HotBot hands the tablet back to Ron
         shutil.rmtree(folder, ignore_errors=True)
+        bundle.unlink(missing_ok=True)
     hot.status(ident, *end)
 
 
