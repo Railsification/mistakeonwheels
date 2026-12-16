@@ -17,6 +17,7 @@ that is the only way this tablet accepts two fingers, and because it is many tim
 """
 import hashlib
 import io
+import itertools
 import json
 import os
 import random
@@ -36,14 +37,16 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.8.0'
+__version__ = '1.9.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
 CONFIG_DIR = Path(os.environ.get('RON_CONFIG_DIR', '/etc/ron-burgundy'))
 GAME = 'com.gof.global'
-MAX_FRAMES = 1500
-MAX_SECONDS = 60 * 60
+MAX_FRAMES = 5000
+MAX_SECONDS = 3 * 60 * 60
+MAP_SIZE = 1199              # X and Y both run from 0 to this
+ZIP_ROOM = 180 * 1024 * 1024
 ZIP_PART = 6 * 1024 * 1024
 SCRCPY = ('3.3.3', 'https://github.com/Genymobile/scrcpy/releases/download/v3.3.3/scrcpy-server-v3.3.3',
           '7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0')
@@ -217,6 +220,27 @@ class Tablet:
                 return
             self.drag_ok = False
         self.call('shell', f'input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(ms)}')
+
+    def where(self, rgb):
+        """The X and Y the game itself prints at the bottom of the map, or None."""
+        h, w = rgb.shape[:2]
+        part = Image.fromarray(np.ascontiguousarray(
+            rgb[int(h * .815):int(h * .855), int(w * .29):int(w * .655)])).convert('L')
+        part = part.resize((part.width * 3, part.height * 3), Image.BICUBIC)
+        grey = np.asarray(part)
+        for level in (170, 190, 220):
+            out = io.BytesIO()
+            Image.fromarray(np.where(grey > level, 0, 255).astype(np.uint8)).save(out, 'PNG')
+            try:
+                text = subprocess.run(['tesseract', '-', '-', '--psm', '7', '-c',
+                                       'tessedit_char_whitelist=#XY:0123456789 '], input=out.getvalue(),
+                                      capture_output=True, timeout=10).stdout.decode('utf-8', 'replace')
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+            m = re.search(r'#\d+\s*X?\s*:?\s*(\d{1,4})\s*Y\s*:?\s*(\d{1,4})\s*$', text.strip())
+            if m and max(int(m[1]), int(m[2])) <= MAP_SIZE:
+                return int(m[1]), int(m[2])
+        return None
 
     def zoom_out(self):
         """Two-finger pinch about the centre. Returns False if this tablet will not allow it."""
@@ -458,8 +482,10 @@ class Scan:
         self.t, self.folder, self.report, self.sleep = tablet, Path(folder), report, sleep
         self.frames, self.pos, self.began, self.zoomed = [], [0.0, 0.0], time.time(), True
         self.scrolled, self.told, self.doing, self.moves = False, time.time(), '', 0
-        self.pinches = []
+        self.pinches, self.need, self.walked = [], 0, 0
         self.fast = False
+        self.gain = [1.0, 1.0]       # how far the map moves for each pixel of finger, sideways and up/down
+        self.seen, self.grid, self.checked, self.shrink = [], None, 0, 1
         self.reach, self.blind, self.unsure, self.log, self.zooms = .42, 0, False, [], 0
 
     def started(self, rgb):
@@ -499,7 +525,7 @@ class Scan:
 
     def story(self):
         h, w = self.rgb.shape[:2]
-        return (f' (screen {w}x{h}, zoom steps {" ".join(self.pinches) or "refused"}, {self.moves} swipes, '
+        return (f' (screen {w}x{h}, zoom steps {" ".join(self.pinches) or "refused"}, {self.moves} swipes, map/finger {self.gain[0]:.2f} {self.gain[1]:.2f}, '
                 f'{len(self.frames)} kept, last readings '
                 + (' '.join(self.log[-6:]) or 'none') + ')')
 
@@ -511,20 +537,75 @@ class Scan:
             return mx * 4, my * 4
         return None
 
-    def move(self, dx, dy, probe=False):
+    def locate(self, trust=False):
+        """Read the game's own coordinates and keep the sums honest with them."""
+        self.checked = self.moves
+        tile = self.t.where(self.rgb)
+        if not tile:
+            return False
+        if self.grid is not None:
+            to_tile, to_px = self.grid
+            guess = to_tile @ np.array([*self.pos, 1.0])
+            off = float(np.abs(guess - tile).max())
+            if off > 200 or (off > 12 and not trust):
+                return False                      # a misread number, most likely
+            real = to_px @ np.array([*tile, 1.0])
+            if trust or np.abs(real - self.pos).max() > 200:
+                self.pos = [float(real[0]), float(real[1])]
+                return True
+        self.seen.append((*self.pos, *tile))
+        p = np.array(self.seen[:12] + self.seen[12:][-200:], float)
+        good = np.ones(len(p), bool)
+        if self.grid is None:
+            # A misread number can slip in, so keep only the readings that agree with each other.
+            votes, flat = np.zeros(len(p), bool), np.c_[p[:, :2], np.ones(len(p))]
+            for trio in itertools.combinations(range(min(len(p), 14)), 3):
+                m = flat[list(trio)]
+                if abs(np.linalg.det(m)) < 4e4:
+                    continue
+                fit = np.linalg.solve(m, p[list(trio), 2:])
+                agree = np.abs(flat @ fit - p[:, 2:]).max(1) < 4
+                if agree.sum() > votes.sum():
+                    votes = agree
+            good = votes
+        p = p[good]
+        if len(p) >= 5 and np.ptp(p[:, 0]) > 300 and np.ptp(p[:, 1]) > 300:
+            to_tile = np.linalg.lstsq(np.c_[p[:, :2], np.ones(len(p))], p[:, 2:], rcond=None)[0].T
+            if abs(np.linalg.det(to_tile[:, :2])) > 1e-9:
+                inv = np.linalg.inv(to_tile[:, :2])
+                self.grid = to_tile, np.c_[inv, -inv @ to_tile[:, 2]]
+                if not good.all():
+                    self.seen = [s for s, g in zip(self.seen, good) if g]
+        return True
+
+    def move(self, dx, dy, probe=False, amount=None):
         """Move the view one step. True if it moved, False at the edge of the map."""
         self.moves += 1
         if time.time() - self.told > 40:
             self.told = time.time()
-            self.report(f'{self.doing or "Scrolling"}: {self.moves} swipes, {len(self.frames)} screenshots, '
-                        f'at {self.pos[0]:.0f},{self.pos[1]:.0f}, readings {" ".join(self.log[-3:])}')
+            at = ''
+            if self.grid is not None:
+                tile = self.grid[0] @ np.array([*self.pos, 1.0])
+                at = f', at X {tile[0]:.0f} Y {tile[1]:.0f}'
+            left = ''
+            if self.frames and self.need:
+                each = (time.time() - self.walked) / len(self.frames)
+                left = f' of about {self.need}, around {max(1, round(each * max(0, self.need - len(self.frames)) / 60))} min left'
+            self.report(f'{self.doing or "Scrolling"}: {len(self.frames)} screenshots{left}{at}, {self.moves} swipes, '
+                        f'readings {" ".join(self.log[-3:])}')
         h, w = self.rgb.shape[:2]
         x0, y0, x1, y1 = crop_box(w, h)
         for attempt in range(1 if probe else 3):
+            # fx, fy: how far the map should move. The finger may need to travel further than that.
             fx, fy = (x1 - x0) * self.reach * random.uniform(.94, 1.06), (y1 - y0) * self.reach * random.uniform(.94, 1.06)
-            cx = (x0 + x1) / 2 + random.uniform(-.06, .06) * w
-            cy = (y0 + y1) / 2 + random.uniform(-.06, .06) * h
-            self.t.swipe(cx + dx * fx / 2, cy + dy * fy / 2, cx - dx * fx / 2, cy - dy * fy / 2,
+            if amount:
+                fx, fy = min(fx, amount), min(fy, amount)
+            px, py = min(fx / self.gain[0], .74 * w), min(fy / self.gain[1], .48 * h)
+            fx, fy = px * self.gain[0], py * self.gain[1]
+            # Start on open map: clear of the event icons top right and the buttons down low.
+            cx = w * (.5 if dx else .42) + random.uniform(-.02, .02) * w
+            cy = h * (.5 if dx else .45) + random.uniform(-.02, .02) * h
+            self.t.swipe(cx + dx * px / 2, cy + dy * py / 2, cx - dx * px / 2, cy - dy * py / 2,
                          random.randint(750, 1050))
             want = (dx * fx / 4, dy * fy / 4)
             for n, wait in enumerate((random.uniform(.15, .3), .5, 1.5, 3)):   # land may still be loading in
@@ -541,6 +622,13 @@ class Scan:
                 if self.blind > self.BLIND:
                     raise Lost('Ron lost his place on the map' + self.story(),
                                [('The last view Ron knew', self.rgb), ('What he saw next', rgb)])
+                if self.grid is not None:
+                    self.rgb, self.view = rgb, view
+                    self.pos = [self.pos[0] + dx * fx, self.pos[1] + dy * fy]
+                    if self.locate(trust=True):      # the game says where he is, so nothing is lost
+                        self.blind, self.unsure = 0, True
+                        return True
+                    self.pos = [self.pos[0] - dx * fx, self.pos[1] - dy * fy]
                 # Keep going on the distance he pushed, in smaller steps. Neighbouring rows correct it later.
                 self.reach = max(.22, self.reach * .8)
                 self.pos = [self.pos[0] + dx * fx, self.pos[1] + dy * fy]
@@ -548,8 +636,14 @@ class Scan:
                 return True
             self.rgb, self.view, self.blind = rgb, view, 0
             self.pos = [self.pos[0] + moved[0], self.pos[1] + moved[1]]
-            if moved[0] * dx + moved[1] * dy > .25 * (fx if dx else fy):
+            went = (moved[0] * dx + moved[1] * dy) / (fx if dx else fy)
+            if went > .25:
                 self.unsure = False
+                k = 0 if dx else 1
+                if went > .5:            # not cut short by the edge
+                    self.gain[k] = min(1.6, max(.35, self.gain[k] * (.6 + .4 * went)))
+                if self.grid is not None and self.moves - self.checked >= 8:
+                    self.locate()
                 return True
         if self.unsure and not probe:
             # After a jump, "stuck" may mean a popup instead of the edge. A map still scrolls some other way.
@@ -560,7 +654,8 @@ class Scan:
 
     def relocate(self, rgb, view):
         """Find this view among the pictures already taken."""
-        for f in sorted(self.frames, key=lambda f: abs(f['x'] - self.pos[0]) + abs(f['y'] - self.pos[1]))[:12]:
+        for f in sorted((f for f in self.frames if f['view'] is not None),
+                        key=lambda f: abs(f['x'] - self.pos[0]) + abs(f['y'] - self.pos[1]))[:12]:
             mx, my, score = shift(f['view'].astype(np.float32), view, None, False)
             if score >= self.GOOD:
                 self.pos, self.rgb, self.view = [f['x'] + mx * 4, f['y'] + my * 4], rgb, view
@@ -571,7 +666,7 @@ class Scan:
         """Save this view and pull its position into line with neighbouring rows."""
         h, w = self.rgb.shape[:2]
         x0, y0, x1, y1 = crop_box(w, h)
-        near = [f for f in self.frames[:-1] if abs(f['x'] - self.pos[0]) < (x1 - x0) * .45
+        near = [f for f in self.frames[-500:-1] if f['view'] is not None and abs(f['x'] - self.pos[0]) < (x1 - x0) * .45
                 and abs(f['y'] - self.pos[1]) < (y1 - y0) * .55]
         fixes = []
         for f in sorted(near, key=lambda f: abs(f['x'] - self.pos[0]) + abs(f['y'] - self.pos[1]))[:2]:
@@ -583,11 +678,14 @@ class Scan:
         if fixes:
             self.pos = [sum(f[0] for f in fixes) / len(fixes), sum(f[1] for f in fixes) / len(fixes)]
         path = self.folder / f'{len(self.frames):04d}.jpg'
-        Image.fromarray(np.ascontiguousarray(self.rgb[y0:y1, x0:x1])).save(path, quality=80)
+        img = Image.fromarray(np.ascontiguousarray(self.rgb[y0:y1, x0:x1]))
+        if self.shrink < 1:
+            img = img.resize((int(img.width * self.shrink), int(img.height * self.shrink)), Image.LANCZOS)
+        img.save(path, quality=80 if self.shrink > .6 else 72)
+        if len(self.frames) > 500:
+            self.frames[-500]['view'] = None     # long finished; saves memory on a big map
         self.frames.append({'x': self.pos[0], 'y': self.pos[1], 'path': path, 'view': self.view.astype(np.uint8),
                             'w': x1 - x0, 'h': y1 - y0})
-        if len(self.frames) % 25 == 1:
-            self.report(f'{len(self.frames)} screenshots taken')
 
     def full(self):
         return len(self.frames) >= MAX_FRAMES or time.time() - self.began > MAX_SECONDS
@@ -608,9 +706,100 @@ class Scan:
             if abs(gap) < .3 * self.rgb.shape[1] or not self.move(1 if gap > 0 else -1, 0):
                 return
 
+    def learn(self):
+        """A few moves with the coordinates read each time tell Ron the scale and where the corners are."""
+        self.locate()
+        for dx, dy in ((1, 0), (0, 1), (1, 0), (0, 1), (-1, 0), (0, -1), (-1, 0), (0, -1)) * 2:
+            if self.move(dx, dy):
+                self.locate()
+            if self.grid is not None:
+                break
+            if self.moves > 10 and not self.seen:
+                break
+        return self.grid is not None
+
+    def corners(self):
+        n = MAP_SIZE
+        return (self.grid[1] @ np.array([[0, n, n, 0], [0, 0, n, n], [1, 1, 1, 1]], float)).T
+
+    def go(self, x=None, y=None):
+        """Travel to a place on the map. Targets may be functions, so they sharpen on the way."""
+        for _ in range(1500):
+            gaps = [((v() if callable(v) else v) - p) if v is not None else 0 for v, p in zip((x, y), self.pos)]
+            k = 0 if abs(gaps[0]) > abs(gaps[1]) else 1
+            if abs(gaps[k]) < 90:
+                return True
+            step = [0, 0]
+            step[k] = 1 if gaps[k] > 0 else -1
+            if not self.move(*step, amount=abs(gaps[k])):
+                other = 1 - k                 # against the slanted edge: slide along it
+                step = [0, 0]
+                step[other] = 1 if gaps[other] > 0 else -1
+                if abs(gaps[other]) < 90 or not self.move(*step, amount=abs(gaps[other])):
+                    return False
+        return False
+
+    def sweep(self):
+        """Rows across the whole map, using the game's coordinates for the edges."""
+        h, w = self.rgb.shape[:2]
+        x0, y0, x1, y1 = crop_box(w, h)
+        cw, ch = x1 - x0, y1 - y0
+
+        def span(y):
+            """Left and right end of the map at this height."""
+            c, xs = self.corners(), []
+            for a, b in zip(c, np.roll(c, -1, 0)):
+                for yy in (y - ch * .4, y, y + ch * .4):
+                    if min(a[1], b[1]) <= yy <= max(a[1], b[1]) and a[1] != b[1]:
+                        xs.append(a[0] + (b[0] - a[0]) * (yy - a[1]) / (b[1] - a[1]))
+            return (min(xs), max(xs)) if xs else None
+        c = self.corners()
+        area = abs(sum(c[i][0] * c[i - 1][1] - c[i - 1][0] * c[i][1] for i in range(4))) / 2
+        need = int(area / (cw * self.reach * ch * .78)) + 1
+        if need > MAX_FRAMES:
+            raise TooClose(f'The map is zoomed in too close: it would take about {need} screenshots' + self.story(),
+                           [('This is as far out as Ron got', self.rgb)])
+        for size in (1, .8, .65, .5, .4):
+            self.shrink = size
+            if need * 190_000 * size * size < ZIP_ROOM:
+                break
+        self.need = need
+        self.doing = 'Going to the top corner'
+        self.report(f'About {need} screenshots to take. Going to the top corner')
+        top = lambda: self.corners()[:, 1].min()
+        self.go(lambda: self.corners()[self.corners()[:, 1].argmin()][0], lambda: top() + ch * .3)
+        self.doing, side = 'Photographing the map', -1
+        self.walked = time.time()
+        y = self.pos[1]
+        while not self.full() and y < self.corners()[:, 1].max() - ch * .1:
+            ends = span(y)
+            if ends:
+                left, right = ends[0] + cw * .25, ends[1] - cw * .25
+                if right < left:
+                    left = right = (left + right) / 2
+                start, stop = (left, right) if abs(self.pos[0] - left) < abs(self.pos[0] - right) else (right, left)
+                self.go(start, y)
+                self.keep()
+                side = 1 if stop > start else -1
+                while (stop - self.pos[0]) * side > cw * .2 and not self.full():
+                    if not self.move(side, 0, amount=max(120, abs(stop - self.pos[0]))):
+                        break
+                    if abs(self.pos[1] - y) > ch * .2:      # nudged off the row by the edge or a correction
+                        self.go(None, y)
+                    self.keep()
+            y += ch * .78
+        return self.frames
+
     def run(self):
-        """Corner first, then left and right along each row until nothing is left below."""
+        """By coordinates when they can be read, otherwise by feeling for the edges."""
         self.start()
+        self.doing = 'Reading the coordinates'
+        if self.learn():
+            tile = self.t.where(self.rgb)
+            say('grid:', np.round(self.grid[0], 5).tolist(), 'gain:', self.gain)
+            self.report(f'At X {tile[0]} Y {tile[1]}' if tile else 'Coordinates found')
+            return self.sweep()
+        say('coordinates could not be read, feeling for the edges instead')
         self.doing = 'Finding the top of the map'
         self.report(self.doing)
         for _ in range(4):           # the map may be a diamond, so climb along its edge

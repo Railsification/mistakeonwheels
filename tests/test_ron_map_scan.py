@@ -46,10 +46,24 @@ class FakeTablet:
         self.c = [size[0] * .6, size[1] * .4]
         self.swipes = self.zooms = 0
         self.popup_at = None
+        self.ratio = .55                       # the real map moves about half as far as the finger
         self.frozen = False
 
     def connect(self):
         pass
+
+    read_rate = .9
+
+    def where(self, rgb):
+        if self.popup_at and self.swipes >= self.popup_at:
+            return None
+        if self.rand.random() > self.read_rate:
+            return None if self.read_rate < 0 else self.rand.choice([None, (self.rand.randrange(1200), self.rand.randrange(1200))])
+        a, b = self.size
+        u, v = self.c[0] / a, self.c[1] / b
+        if self.diamond:
+            u, v = u - v + .5, 1.5 - u - v
+        return round(min(1, max(0, u)) * 1199), round(min(1, max(0, v)) * 1199)
 
     def touch(self):
         return True
@@ -76,7 +90,7 @@ class FakeTablet:
         self.swipes += 1
         if self.frozen:
             return
-        fling = self.rand.uniform(.95, 1.12)   # the game never moves exactly as far as the finger
+        fling = self.rand.uniform(.95, 1.12) * self.ratio   # the game never moves exactly as far as the finger
         dx, dy = (x1 - x2) * fling, (y1 - y2) * fling
         for _ in range(60):
             if self.inside(self.c[0] + dx / 60, self.c[1] + dy / 60):
@@ -133,8 +147,9 @@ class ScanTests(unittest.TestCase):
         err = max(max(abs(f['true'][0] - f['x'] - ox), abs(f['true'][1] - f['y'] - oy)) for f in frames)
         return seen / total, err
 
-    def scan_world(self, **kw):
+    def scan_world(self, read_rate=.9, **kw):
         t = FakeTablet(**kw)
+        t.read_rate = read_rate
         s = scan.Scan(t, self.tmp.name, lambda text: None, sleep=lambda n: None)
         keep = s.keep
 
@@ -151,6 +166,16 @@ class ScanTests(unittest.TestCase):
             cover, err = self.coverage(t, s.frames)
             self.assertGreater(cover, .97, seed)
             self.assertLess(err, 45, seed)
+
+    def test_without_coordinates_it_feels_for_the_edges(self):
+        t, s = self.scan_world(read_rate=-1, size=(1800, 1400))
+        self.assertGreater(self.coverage(t, s.frames)[0], .95)
+
+    def test_large_map_is_swept_without_waste(self):
+        t, s = self.scan_world(size=(9000, 5000), seed=6)
+        cover, err = self.coverage(t, s.frames)
+        self.assertGreater(cover, .97)
+        self.assertLess(len(s.frames), s.need * 1.5)
 
     def test_square_map_is_fully_covered(self):
         t, s = self.scan_world(diamond=False, size=(1800, 1500))
@@ -370,6 +395,7 @@ class ScanTests(unittest.TestCase):
     def test_zoomed_in_map_stops_early_with_a_picture(self):
         t, hot = FakeTablet(size=(600, 90000), diamond=False), FakeHot()
         t.c = [300, 89000]
+        t.read_rate = -1
         scan.do_job(hot, 'map_1', t, lambda n: None)
         self.assertEqual(hot.states[-1][0], 'failed')
         self.assertIn('zoomed in too close', hot.states[-1][1])
@@ -401,6 +427,7 @@ class ScanTests(unittest.TestCase):
     def test_still_popup_is_not_mistaken_for_the_edge(self):
         t, hot = FakeTablet(), FakeHot()
         real, still = t.screen, t.rng.integers(0, 255, (H, W, 3)).astype(np.uint8)
+        t.popup_at = 25
         t.screen = lambda: still if t.swipes >= 25 else real()
         scan.do_job(hot, 'map_1', t, lambda n: None)
         self.assertEqual(hot.states[-1][0], 'lost', hot.states[-1])

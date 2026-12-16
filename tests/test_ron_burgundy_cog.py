@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.5.0'
+__version__ = '1.5.1'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -861,6 +861,22 @@ class MapScanTests(RonCogTests):
         self.assertTrue(self.pi_applies()); self.tick()
         self.assertIsNone(poll('1.1.0'))
         self.assertEqual(len(self.sent()), 2)
+
+    def test_old_scanner_hands_over_to_the_new_one(self):
+        def req(version, payload=None):
+            r = FakeRequest(payload)
+            r.headers['User-Agent'] = 'ron-map-scan/' + version
+            return r
+        self.start(monitor=False)
+        ident = body(run(self.cog.map_next(req('1.8.0'))))['job']['id']
+        msg = {'id': ident, 'state': 'running', 'detail': 'x'}
+        self.assertEqual(body(run(self.cog.map_status(req('1.8.0', msg)))), {'stop': True})
+        run(self.cog.map_status(req('1.8.0', {**msg, 'state': 'failed'})))
+        self.assertIsNone(body(run(self.cog.map_next(req('1.8.0'))))['job'])
+        self.assertEqual(body(run(self.cog.map_next(req(ron.MAP_SCANNER_MIN))))['job']['id'], ident)
+        self.assertEqual(body(run(self.cog.map_status(req(ron.MAP_SCANNER_MIN, msg)))), {'stop': False})
+        self.tick()
+        self.assertEqual(self.sent(), [])
 
     def test_updated_scanner_leaves_a_stopped_scan_alone(self):
         self.start(monitor=False)
