@@ -609,6 +609,18 @@ class MiniMap(unittest.TestCase):
         self.assertTrue(t.plain_map(page))
         self.assertEqual(pressed, [(103, 228)])
 
+    def test_knows_when_the_map_is_in_another_state(self):
+        t, pressed = scan.Tablet.__new__(scan.Tablet), []
+        t.press = lambda x, y: pressed.append((x, y))
+        t.fingers, t.call = None, lambda *a: pressed.append(a)
+        page = np.full((1920, 1200, 3), (110, 150, 230), np.uint8)
+        self.assertFalse(t.abroad(page))
+        self.assertFalse(t.my_city(page))
+        page[1395:1480, 430:515] = (20, 92, 150)
+        self.assertTrue(t.abroad(page))
+        self.assertTrue(t.my_city(page))
+        self.assertEqual(len(pressed), 1)
+
     def test_no_box_is_none(self):
         self.assertIsNone(find_box(np.random.default_rng(2).integers(0, 255, (1920, 1200, 3)).astype(np.uint8)))
         self.assertIsNone(find_box(np.full((1920, 1200, 3), 255, np.uint8)))

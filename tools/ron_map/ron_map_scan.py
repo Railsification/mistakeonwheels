@@ -41,7 +41,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.16.1'
+__version__ = '1.17.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -283,13 +283,20 @@ class Tablet:
         self.press(w * .0855, h * .158)
         return True
 
-    def my_city(self, rgb):
-        """Press the game's My City arrow if it is showing: a blue disc, always in the same place."""
+    def abroad(self, rgb):
+        """The game's My City arrow only shows when the map is in another state: a blue disc, always in one place."""
         h, w = rgb.shape[:2]
         for x, y in ((.394, .729), (.363, .747), (.424, .747), (.394, .766)):
             r, g, b = (int(v) for v in rgb[int(h * y), int(w * x)])
             if not (b > 115 and b - r > 80 and 60 < g < 125):
                 return False
+        return True
+
+    def my_city(self, rgb):
+        """Press the game's My City arrow if it is showing: a blue disc, always in the same place."""
+        if not self.abroad(rgb):
+            return False
+        h, w = rgb.shape[:2]
         x, y = w * random.uniform(.46, .53), h * random.uniform(.744, .751)
         if not (self.fingers and self.finger([(x, y, x + 1, y + 1)], .08, .02)):
             self.call('shell', f'input tap {int(x)} {int(y)}')
@@ -674,6 +681,7 @@ MINI = (968.2, 128.6, 130.2, 98.4)      # centre of the state's diamond, half it
 MINI_AREA = (740, 1200, 0, 290)         # where the box can be: left, right, top, bottom
 MINI_TALL = (86, 103)                   # box height at the zoom that fills every territory with its colour
 
+NODE_SCALE = 113.8                       # screen pixels for each mini-map pixel when that box is 62 high
 NODE_TALL = (59, 70)                     # box height at the zoom that shows alliance resource nodes
 
 
@@ -950,13 +958,15 @@ class Scan:
         self.rgb, self.view = self.look()
         self.shown(self.rgb)
         self.report('Resource nodes are showing, box ' + ' '.join(tried))
-        self.doing = 'Getting his bearings'
-        self.locate()
-        for dx, dy in ((-1, 0), (0, 1), (-1, 0), (0, 1), (0, -1), (1, 0)):
-            self.move(dx, dy)
-            self.locate()
-        if self.grid is None:
-            raise Lost('The mini-map could not be read' + self.story(), [('What Ron was looking at', self.rgb)])
+        # The scale at this zoom is known, so one look at the mini-map says exactly where he is.
+        self.scale = NODE_SCALE * (62 / self.tall) ** 2
+        at = mini_box(self.rgb, self.tall) or at
+        self.pos, self.at = [self.scale * at[0], self.scale * at[1]], (at[0], at[1])
+        cx, cy, hw, hh = MINI
+        size = MAP_SIZE + 1
+        to_px = self.scale * np.array([[hw / size, -hw / size, cx], [-hh / size, -hh / size, cy + hh]])
+        inv = np.linalg.inv(to_px[:, :2])
+        self.grid = np.c_[inv, -inv @ to_px[:, 2]], to_px
         self.reach, self.free = .5, True
         stops = []
         for line in route:
@@ -1039,13 +1049,15 @@ class Scan:
 
     def place(self, near):
         """Where the mini-map says this view is. Next door the mini-map shows the other state, so allow for that."""
+        if self.panel and getattr(self.t, 'abroad', lambda rgb: False)(self.rgb):
+            raise Lost('Ron crossed into the state next door' + self.story(), [('What Ron was looking at', self.rgb)])
         at = mini_box(self.rgb, self.tall)
         self.reads[bool(at)] += 1
         if not at:
             return None
         off = self.grid[1][:, 2] - np.array([self.scale * MINI[0], self.scale * (MINI[1] + MINI[3])])
         here = self.scale * np.array(at[:2]) + off
-        ways = [(0, 0)] + [(a * MINI[2], b * MINI[3]) for a in (-1, 1) for b in (-1, 1)]
+        ways = [(0, 0)] + ([] if self.panel else [(a * MINI[2], b * MINI[3]) for a in (-1, 1) for b in (-1, 1)])
         best = min(ways, key=lambda v: float(np.abs(here + self.scale * np.array(v) - near).sum()))
         self.away, self.at = best != (0, 0), (at[0] + best[0], at[1] + best[1])
         here = here + self.scale * np.array(best)
