@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.5.2'
+__version__ = '1.5.3'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -877,6 +877,21 @@ class MapScanTests(RonCogTests):
         self.assertEqual(body(run(self.cog.map_status(req(ron.MAP_SCANNER_MIN, msg)))), {'stop': False})
         self.tick()
         self.assertEqual(self.sent(), [])
+
+    def test_scan_finished_by_an_outdated_scanner_is_done_again_once(self):
+        def poll(version):
+            r = FakeRequest(); r.headers['User-Agent'] = 'ron-map-scan/' + version
+            return body(run(self.cog.map_next(r)))['job']
+        self.start(monitor=False)
+        poll('1.12.0')
+        m = self.cog._map_read(); m['state'] = 'completed'; self.cog._map_save(m)
+        self.assertIsNone(poll('1.12.0'))
+        poll(ron.MAP_SCANNER_MIN)
+        self.assertEqual(self.cog._map_read()['state'], 'queued')
+        m = self.cog._map_read(); m['state'] = 'completed'; self.cog._map_save(m)
+        self.assertIsNone(poll(ron.MAP_SCANNER_MIN))
+        self.assertIsNone(poll('99.0.0'))
+        self.assertEqual(self.cog._map_read()['state'], 'completed')
 
     def test_updated_scanner_leaves_a_stopped_scan_alone(self):
         self.start(monitor=False)

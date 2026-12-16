@@ -41,7 +41,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.12.0'
+__version__ = '1.13.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -668,7 +668,27 @@ def mini_box(rgb, tall=None, score_too=False):
         best = max((n for n in near if n), key=lambda n: n[0], default=best)
     if score_too:
         return best
-    return best[1] if best[0] > .5 else None
+    if best[0] <= .5:
+        return None
+    x, y, t = best[1]
+    if tall:                                # settle it to a fraction of a pixel on the outline itself
+        glow = np.zeros((H, W), np.float32)
+        glow[pad:] = np.clip(np.asarray(img).min(2).astype(np.float32) - 190, 0, 60)
+        cx, cy, half = x - x0, y + pad, t * .295
+        a, b = int(cy - t * .3), int(cy + t * .3)
+        c, d = int(cx - half * .5), int(cx + half * .5)
+
+        def middle(v, at):
+            lo = max(0, int(round(at)) - 5)
+            v = v[lo:lo + 11]
+            v = np.clip(v - v.max(initial=0) * .4, 0, None)
+            return lo + float((v * np.arange(len(v))).sum() / v.sum()) if v.sum() > 0 else at
+        # medians across the line, so the icons and dots under the box do not pull it sideways
+        cols, rows = np.median(glow[max(pad, a):b], 0), np.median(glow[:, c:d], 1)
+        x = (middle(cols, cx - half) + middle(cols, cx + half)) / 2 + x0
+        low = middle(rows, cy + t / 2)
+        y = (low - t / 2 if cy - t / 2 - 4 < pad else (middle(rows, cy - t / 2) + low) / 2) - pad
+    return x, y, t
 
 
 # ---- the scan -----------------------------------------------------------------------------
@@ -685,6 +705,7 @@ class Scan:
         self.scrolled, self.told, self.doing, self.moves = False, time.time(), '', 0
         self.pinches, self.need, self.walked, self.reads = [], 0, 0, [0, 0]
         self.fast, self.mini, self.tall, self.scale = False, None, 0, 0
+        self.free, self.away, self.at, self.fit = False, False, None, ''
         self.gain = [1.0, 1.0]       # how far the map moves for each pixel of finger, sideways and up/down
         self.seen, self.grid, self.checked, self.shrink = [], None, 0, 1
         self.reach, self.blind, self.unsure, self.log, self.zooms = .42, 0, False, [], 0
@@ -900,6 +921,108 @@ class Scan:
                     self.seen = [s for s, g in zip(self.seen, good) if g]
         return True
 
+    def place(self, near):
+        """Where the mini-map says this view is. Next door the mini-map shows the other state, so allow for that."""
+        at = mini_box(self.rgb, self.tall)
+        self.reads[bool(at)] += 1
+        if not at:
+            return None
+        off = self.grid[1][:, 2] - np.array([self.scale * MINI[0], self.scale * (MINI[1] + MINI[3])])
+        here = self.scale * np.array(at[:2]) + off
+        ways = [(0, 0)] + [(a * MINI[2], b * MINI[3]) for a in (-1, 1) for b in (-1, 1)]
+        best = min(ways, key=lambda v: float(np.abs(here + self.scale * np.array(v) - near).sum()))
+        self.away, self.at = best != (0, 0), (at[0] + best[0], at[1] + best[1])
+        here = here + self.scale * np.array(best)
+        return [float(here[0]), float(here[1])]
+
+    def glide(self, dx, dy, amount=None):
+        """One step on the state overview: swipe, then read the mini-map."""
+        h, w = self.rgb.shape[:2]
+        x0, y0, x1, y1 = crop_box(w, h)
+        for _ in range(3):
+            fx, fy = (x1 - x0) * self.reach * random.uniform(.95, 1.05), (y1 - y0) * self.reach * random.uniform(.95, 1.05)
+            if amount:
+                fx, fy = min(fx, amount), min(fy, amount)
+            px, py = min(fx / self.gain[0], .74 * w), min(fy / self.gain[1], .48 * h)
+            cx, cy = w * (.5 if dx else .42) + random.uniform(-.02, .02) * w, h * (.5 if dx else .45) + random.uniform(-.02, .02) * h
+            self.t.swipe(cx + dx * px / 2, cy + dy * py / 2, cx - dx * px / 2, cy - dy * py / 2, random.randint(750, 1050))
+            want = np.array([self.pos[0] + dx * px * self.gain[0], self.pos[1] + dy * py * self.gain[1]])
+            now = None
+            for wait in (random.uniform(.35, .5), .5, 1, 2):
+                self.sleep(wait)
+                self.rgb, self.view = self.look()
+                now = self.place(want)
+                if now:
+                    break
+            if not now:
+                self.blind += 1
+                if self.blind > self.BLIND:
+                    raise Lost('The mini-map disappeared' + self.story(), [('What Ron was looking at', self.rgb)])
+                continue
+            self.blind = 0
+            went = ((now[0] - self.pos[0]) * dx + (now[1] - self.pos[1]) * dy)
+            self.log.append(f'{went:.0f}px')
+            self.pos = now
+            if went > .25 * (px * self.gain[0] if dx else py * self.gain[1]):
+                return True
+        return False
+
+    def settle(self):
+        """Final positions: every picture's mini-map reading and every match with its neighbours, all at once."""
+        fs = self.frames
+        at, pos = np.array([f['at'] for f in fs]), np.array([[f['x'], f['y']] for f in fs])
+        cw, ch = fs[0]['w'], fs[0]['h']
+        links = []
+        for i, f in enumerate(fs):
+            gap = np.abs(pos[:i] - pos[i])
+            near = [j for j in np.argsort(gap.sum(1)) if gap[j][0] < .72 * cw and gap[j][1] < .85 * ch][:6]
+            for j in near:
+                want = (pos[i] - pos[j]) / 4
+                mx, my, score = shift(fs[j]['view'].astype(np.float32), f['view'].astype(np.float32), tuple(want), False)
+                if score > .5 and abs(mx - want[0]) < 30 and abs(my - want[1]) < 30:
+                    links.append((i, j, mx * 4, my * 4, score))
+            if i % 40 == 39:
+                self.report(f'Matching up the pictures, {i + 1} of {len(fs)}')
+        scale = self.scale
+        if len(links) > 20:
+            a = np.array(links)
+            i, j = a[:, 0].astype(int), a[:, 1].astype(int)
+            d = np.c_[a[:, 2], a[:, 3]]
+            for _ in range(3):
+                m = at[i] - at[j]
+                long = np.abs(m).max(1) > 4
+                each = (d * m).sum(1)[long] / (m ** 2).sum(1)[long]
+                if len(each) > 10:
+                    scale = float(np.median(each))
+                prior = scale * at
+                out = np.zeros_like(pos)
+                for k in (0, 1):
+                    r = np.zeros(len(links))
+                    p = prior[:, k]
+                    for _ in range(8):                      # links that disagree with the rest fade out
+                        weigh = a[:, 4] / 9 / (1 + (r / 10) ** 2)
+                        A = np.diag(np.full(len(fs), 1 / 400.))
+                        b = prior[:, k] / 400.
+                        np.add.at(A, (i, i), weigh); np.add.at(A, (j, j), weigh)
+                        np.add.at(A, (i, j), -weigh); np.add.at(A, (j, i), -weigh)
+                        np.add.at(b, i, weigh * d[:, k]); np.add.at(b, j, -weigh * d[:, k])
+                        p = np.linalg.solve(A, b)
+                        r = p[i] - p[j] - d[:, k]
+                    out[:, k] = p
+            pos = out
+            self.fit = f'{len(links)} matches, typical miss {np.median(np.abs(r)):.1f} px, scale {scale:.2f}'
+        else:
+            pos = scale * at
+            self.fit = f'only {len(links)} matches, scale {scale:.2f}'
+        for f, (x, y) in zip(fs, pos):
+            f['x'], f['y'] = float(x), float(y)
+        self.scale = scale
+        cx, cy, hw, hh = MINI
+        n = MAP_SIZE + 1
+        to_px = np.array([[scale * hw / n, -scale * hw / n, scale * cx], [-scale * hh / n, -scale * hh / n, scale * (cy + hh)]])
+        inv = np.linalg.inv(to_px[:, :2])
+        self.grid = np.c_[inv, -inv @ to_px[:, 2]], to_px
+
     def move(self, dx, dy, probe=False, amount=None):
         """Move the view one step. True if it moved, False at the edge of the map."""
         self.moves += 1
@@ -915,6 +1038,8 @@ class Scan:
                 left = f' of about {self.need}, around {max(1, round(each * max(0, self.need - len(self.frames)) / 60))} min left'
             self.report(f'{self.doing or "Scrolling"}: {len(self.frames)} screenshots{left}{at}, {self.moves} swipes, '
                         f'readings {" ".join(self.log[-3:])}')
+        if self.free:
+            return self.glide(dx, dy, amount)
         h, w = self.rgb.shape[:2]
         x0, y0, x1, y1 = crop_box(w, h)
         for attempt in range(1 if probe else 3):
@@ -988,7 +1113,9 @@ class Scan:
         """Save this view and pull its position into line with neighbouring rows."""
         h, w = self.rgb.shape[:2]
         x0, y0, x1, y1 = crop_box(w, h)
-        near = [f for f in self.frames[-500:-1] if f['view'] is not None and abs(f['x'] - self.pos[0]) < (x1 - x0) * .45
+        if self.free and self.away:
+            return                      # the middle of this view is in the state next door
+        near = [] if self.free else [f for f in self.frames[-500:-1] if f['view'] is not None and abs(f['x'] - self.pos[0]) < (x1 - x0) * .45
                 and abs(f['y'] - self.pos[1]) < (y1 - y0) * .55]
         fixes = []
         for f in sorted(near, key=lambda f: abs(f['x'] - self.pos[0]) + abs(f['y'] - self.pos[1]))[:2]:
@@ -1006,7 +1133,7 @@ class Scan:
         img.save(path, quality=80 if self.shrink > .6 else 72)
         if len(self.frames) > 500:
             self.frames[-500]['view'] = None     # long finished; saves memory on a big map
-        self.frames.append({'clear': bool(self.mini), 'x': self.pos[0], 'y': self.pos[1], 'path': path, 'view': self.view.astype(np.uint8),
+        self.frames.append({'clear': bool(self.mini), 'at': self.at, 'x': self.pos[0], 'y': self.pos[1], 'path': path, 'view': self.view.astype(np.uint8),
                             'w': x1 - x0, 'h': y1 - y0})
 
     def full(self):
@@ -1123,10 +1250,15 @@ class Scan:
                 self.locate()
             if self.grid is None:
                 raise Lost('The mini-map could not be read' + self.story(), [('What Ron was looking at', self.rgb)])
-            self.reach = .55
+            self.reach, self.free = .55, True
             tile = self.grid[0] @ np.array([*self.pos, 1.0])
             self.report(f'At about X {tile[0]:.0f} Y {tile[1]:.0f}, scale {self.scale:.1f}')
-            return self.sweep()
+            self.sweep()
+            if not self.frames:
+                raise Lost('No pictures were kept' + self.story(), [('What Ron was looking at', self.rgb)])
+            self.report(f'Matching up {len(self.frames)} pictures')
+            self.settle()
+            return self.frames
         if self.learn():
             tile = self.t.where(self.rgb)
             say('grid:', np.round(self.grid[0], 5).tolist(), 'gain:', self.gain)
@@ -1415,7 +1547,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
             h, w = scan.rgb.shape[:2]
             left, top = crop_box(w, h)[:2]       # a frame starts at the crop's corner, the tile is mid-screen
             fit = scan.grid[1] - np.array([[0, 0, x0 - w / 2 + left], [0, 0, y0 - h / 2 + top]])
-            report(f'Scale {scan.scale:.2f}, mini-map read {scan.reads[1]} of {sum(scan.reads)} times')
+            report(f'Map joined: {scan.fit}, mini-map read {scan.reads[1]} of {sum(scan.reads)} times')
             where = []
             for n, (r, c, img) in enumerate(tiles(frames)):
                 if n < 60:
