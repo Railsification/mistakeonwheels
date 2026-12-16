@@ -41,7 +41,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.11.0'
+__version__ = '1.12.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -614,6 +614,63 @@ class Digits:
                 self.learned.add(k)
 
 
+# ---- the state overview ---------------------------------------------------------------------
+# Zoomed out, the game hides the coordinates but draws a mini-map of the state with a white box for
+# the view. All numbers are for a 1200 pixel wide screen.
+
+MINI = (968.2, 128.6, 130.2, 98.4)      # centre of the state's diamond, half its width, half its height
+MINI_AREA = (740, 1200, 0, 290)         # where the box can be: left, right, top, bottom
+MINI_TALL = (86, 103)                   # box height at the zoom that fills every territory with its colour
+
+
+def mini_box(rgb, tall=None, score_too=False):
+    """(x, y, height) of the view box on the mini-map, or None. Give its height once known."""
+    h, w = rgb.shape[:2]
+    x0, x1, y0, y1 = MINI_AREA
+    part = np.ascontiguousarray(rgb[:int(y1 * w / 1200), int(x0 * w / 1200):])
+    img = Image.fromarray(part)
+    if w != 1200:
+        img = img.resize((x1 - x0, y1), Image.BILINEAR)
+    white = (np.asarray(img).min(2) > 222).astype(np.float32)
+    pad = 80                            # near the top of the state the box runs off the screen
+    m = np.full((white.shape[0] + pad, white.shape[1]), np.nan, np.float32)
+    m[pad:] = white
+    known = np.pad(np.cumsum(np.cumsum(~np.isnan(m), 0), 1), ((1, 0), (1, 0)))
+    total = np.pad(np.cumsum(np.cumsum(np.nan_to_num(m), 0, np.float64), 1), ((1, 0), (1, 0)))
+    H, W = m.shape
+    best = (0, None)
+    for t in ([tall] if tall else range(56, 192, 4)):
+        for wide in (round(t * .59),):
+            nh, nw = H - t - 4, W - wide - 4
+            if nh < 1 or nw < 1:
+                continue
+
+            def line(dy, dx, hh, ww):
+                def add(a):
+                    a = a[dy:, dx:]
+                    return a[hh:hh + nh, ww:ww + nw] - a[:nh, ww:ww + nw] - a[hh:hh + nh, :nw] + a[:nh, :nw]
+                n = add(known)
+                return np.where(n > 0, add(total) / np.maximum(n, 1), np.nan)
+            c = max(7, t // 8)              # the corners are round
+            edges = np.stack([line(1, c, 3, wide - 2 * c), line(t + 1, c, 3, wide - 2 * c),
+                              line(c, 1, t - 2 * c, 3), line(c, wide + 1, t - 2 * c, 3)])
+            inner = np.stack([line(9, c, 3, wide - 2 * c), line(t - 8, c, 3, wide - 2 * c),
+                              line(c, 9, t - 2 * c, 3), line(c, wide - 7, t - 2 * c, 3)])
+            seen = (~np.isnan(edges)).sum(0)
+            score = np.where(seen >= 3, np.nansum(np.nan_to_num(edges) - np.nan_to_num(inner), 0) / np.maximum(seen, 1), 0)
+            k = int(score.argmax())
+            if score.flat[k] > best[0]:
+                y, x = divmod(k, nw)
+                best = float(score.flat[k]), (x + 2 + wide / 2 + x0, y + 2 + t / 2 - pad, t)
+    if not tall and best[1]:               # found roughly; now the exact size
+        t = best[1][2]
+        near = [mini_box(rgb, t + d, True) for d in (-2, 0, 2)]
+        best = max((n for n in near if n), key=lambda n: n[0], default=best)
+    if score_too:
+        return best
+    return best[1] if best[0] > .5 else None
+
+
 # ---- the scan -----------------------------------------------------------------------------
 
 class Scan:
@@ -627,7 +684,7 @@ class Scan:
         self.frames, self.pos, self.began, self.zoomed = [], [0.0, 0.0], time.time(), True
         self.scrolled, self.told, self.doing, self.moves = False, time.time(), '', 0
         self.pinches, self.need, self.walked, self.reads = [], 0, 0, [0, 0]
-        self.fast = False
+        self.fast, self.mini, self.tall, self.scale = False, None, 0, 0
         self.gain = [1.0, 1.0]       # how far the map moves for each pixel of finger, sideways and up/down
         self.seen, self.grid, self.checked, self.shrink = [], None, 0, 1
         self.reach, self.blind, self.unsure, self.log, self.zooms = .42, 0, False, [], 0
@@ -640,7 +697,13 @@ class Scan:
 
     def look(self):
         rgb = self.t.screen()
-        return rgb, small(rgb)
+        view = small(rgb)
+        if self.mini:            # buttons and the event bubble stay put while the map moves, so they must not count
+            h, w = view.shape
+            calm = view.mean()
+            for x0, y0, x1, y1 in ((.10, .465, .24, .57), (.34, .715, .67, .76), (.76, .715, .90, .76)):
+                view[int((y0 - .22) / .54 * h):int(np.ceil((y1 - .22) / .54 * h)), int((x0 - .1) / .8 * w):int(np.ceil((x1 - .1) / .8 * w))] = calm
+        return rgb, view
 
     def start(self):
         if not self.t.awake_in_game():
@@ -649,7 +712,8 @@ class Scan:
         self.rgb, self.view = self.look()
         self.fast = self.t.touch()
         self.home()
-        self.furthest()
+        if not self.overview():
+            self.furthest()
         self.sleep(1)
         self.rgb, self.view = self.look()
         if not any(self.move(dx, dy) for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0))):
@@ -658,6 +722,65 @@ class Scan:
         self.scrolled = True
         self.report(f'On the map, zoom steps {" ".join(self.pinches) or "refused"}')
         self.started(self.rgb)
+
+    def overview(self):
+        """Go to the zoom that shows every alliance's territory filled in. False if there is no mini-map."""
+        tried = []
+        for n in range(24):
+            at = mini_box(self.rgb)
+            tried.append(str(at[2]) if at else 'x')
+            if at and MINI_TALL[0] <= at[2] <= MINI_TALL[1]:
+                self.mini, self.tall = (at[0], at[1]), at[2]
+                self.report(f'State overview ready, box {" ".join(tried)}')
+                return True
+            if tried[-10:] == ['x'] * 10:       # fully out by now, and still no mini-map
+                break
+            if not self.t.zoom(not at or at[2] < MINI_TALL[0]):
+                break
+            self.zooms += 1
+            self.sleep(random.uniform(.7, .9))
+            self.rgb, self.view = self.look()
+            self.shown(self.rgb)
+        self.report(f'No state overview, box {" ".join(tried)}')
+        return False
+
+    def mini_grid(self):
+        """Tie the sums to the mini-map: X grows up and to the right, Y up and to the left."""
+        cx, cy, hw, hh = MINI
+        p = np.array(self.seen, float)
+        scale = 50.6 * (93 / self.tall) ** 1.25          # screen pixels for each mini-map pixel
+        d = p - p.mean(0)
+        if np.ptp(p[:, 0]) + np.ptp(p[:, 1]) > 1500:
+            fit = float((d[:, :2] * d[:, 2:]).sum() / max(1e-6, (d[:, 2:] ** 2).sum()))
+            if .6 * scale < fit < 1.7 * scale:
+                scale = fit
+        off = p[-40:, :2].mean(0) - scale * p[-40:, 2:].mean(0)
+        n = MAP_SIZE + 1
+        to_px = np.array([[scale * hw / n, -scale * hw / n, scale * cx + off[0]],
+                          [-scale * hh / n, -scale * hh / n, scale * (cy + hh) + off[1]]])
+        inv = np.linalg.inv(to_px[:, :2])
+        self.grid, self.scale = (np.c_[inv, -inv @ to_px[:, 2]], to_px), scale
+
+    def locate_mini(self, trust):
+        at = mini_box(self.rgb, self.tall)
+        self.reads[bool(at)] += 1
+        if not at:
+            return False
+        if self.grid is not None:
+            cx, cy, hw, hh = MINI
+            a, b = (at[0] - cx) / hw, (cy - at[1]) / hh          # -1..1 across the state
+            n = MAP_SIZE + 1
+            real = self.grid[1] @ np.array([n * (1 + a + b) / 2, n * (1 - a + b) / 2, 1.0])
+            off = float(np.abs(real - self.pos).max())
+            if off > 2500:
+                return False             # the mini-map switched to the state next door
+            far = np.ptp(np.array(self.seen)[:, :2], axis=0).sum()
+            if trust or (off > 220 and far > 4000):       # the scale is well known by then
+                self.pos = [float(real[0]), float(real[1])]
+                return True
+        self.seen.append((*self.pos, at[0], at[1]))
+        self.mini_grid()
+        return True
 
     def snap(self, what):
         """Look again and keep the picture for whoever is watching."""
@@ -736,6 +859,8 @@ class Scan:
     def locate(self, trust=False):
         """Read the game's own coordinates and keep the sums honest with them."""
         self.checked = self.moves
+        if self.mini:
+            return self.locate_mini(trust)
         tile = self.t.where(self.rgb)
         self.reads[bool(tile)] += 1
         if not tile:
@@ -839,7 +964,7 @@ class Scan:
                 k = 0 if dx else 1
                 if went > .5:            # not cut short by the edge
                     self.gain[k] = min(1.6, max(.35, self.gain[k] * (.6 + .4 * went)))
-                if self.grid is not None and self.moves - self.checked >= 8:
+                if self.grid is not None and self.moves - self.checked >= (1 if self.mini else 8):
                     self.locate()
                 return True
         if self.unsure and not probe:
@@ -881,7 +1006,7 @@ class Scan:
         img.save(path, quality=80 if self.shrink > .6 else 72)
         if len(self.frames) > 500:
             self.frames[-500]['view'] = None     # long finished; saves memory on a big map
-        self.frames.append({'x': self.pos[0], 'y': self.pos[1], 'path': path, 'view': self.view.astype(np.uint8),
+        self.frames.append({'clear': bool(self.mini), 'x': self.pos[0], 'y': self.pos[1], 'path': path, 'view': self.view.astype(np.uint8),
                             'w': x1 - x0, 'h': y1 - y0})
 
     def full(self):
@@ -991,6 +1116,17 @@ class Scan:
         """By coordinates when they can be read, otherwise by feeling for the edges."""
         self.start()
         self.doing = 'Reading the coordinates'
+        if self.mini:
+            self.locate()
+            for dx, dy in ((0, -1), (0, -1), (1, 0), (1, 0), (0, -1), (1, 0)):
+                self.move(dx, dy)
+                self.locate()
+            if self.grid is None:
+                raise Lost('The mini-map could not be read' + self.story(), [('What Ron was looking at', self.rgb)])
+            self.reach = .55
+            tile = self.grid[0] @ np.array([*self.pos, 1.0])
+            self.report(f'At about X {tile[0]:.0f} Y {tile[1]:.0f}, scale {self.scale:.1f}')
+            return self.sweep()
         if self.learn():
             tile = self.t.where(self.rgb)
             say('grid:', np.round(self.grid[0], 5).tolist(), 'gain:', self.gain)
@@ -1052,6 +1188,13 @@ def mosaic(frames, box, scale):
             size = (max(1, round(f['w'] * scale) + 1), max(1, round(f['h'] * scale) + 1))
             out.paste(im.resize(size) if scale != 1 else im.copy(),
                       (round((f['x'] - x0) * scale), round((f['y'] - y0) * scale)))
+    for f in frames:                    # then only the parts no button or event bubble can sit on
+        if not f.get('clear') or f['x'] + f['w'] <= x0 or f['x'] >= x1 or f['y'] + f['h'] <= y0 or f['y'] >= y1:
+            continue
+        with Image.open(f['path']) as im:
+            im = im.resize((max(1, round(f['w'] * scale)), max(1, round(f['h'] * scale))))
+            a, b = round(im.width * .175), round(im.width * .8375)
+            out.paste(im.crop((a, 0, b, round(im.height * .9))), (round((f['x'] - x0) * scale) + a, round((f['y'] - y0) * scale)))
     return out
 
 
@@ -1184,6 +1327,17 @@ def say(*a):
     print(*a, flush=True)
 
 
+def tiles(frames):
+    """The joined map at half size, cut into screen-sized pieces, with the tile each one starts at."""
+    x0, y0 = min(f['x'] for f in frames), min(f['y'] for f in frames)
+    x1, y1 = max(f['x'] + f['w'] for f in frames), max(f['y'] + f['h'] for f in frames)
+    for r in range(int(np.ceil((y1 - y0) / 1900))):
+        for c in range(int(np.ceil((x1 - x0) / 3600))):
+            box = (x0 + c * 3600, y0 + r * 1900, x0 + (c + 1) * 3600, y0 + (r + 1) * 1900)
+            if any(f['x'] + f['w'] > box[0] and f['x'] < box[2] and f['y'] + f['h'] > box[1] and f['y'] < box[3] for f in frames):
+                yield r, c, mosaic(frames, box, .5)
+
+
 def pack(frames, extras, target):
     """Everything in one ZIP: the joined map, every screenshot, and where each one sits."""
     with zipfile.ZipFile(target, 'w', zipfile.ZIP_STORED) as z:
@@ -1256,6 +1410,19 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
                     old.unlink()
                 report('Lost his place, starting over')
         took = int(time.time() - scan.began)
+        if scan.mini:
+            x0, y0 = min(f['x'] for f in frames), min(f['y'] for f in frames)
+            h, w = scan.rgb.shape[:2]
+            left, top = crop_box(w, h)[:2]       # a frame starts at the crop's corner, the tile is mid-screen
+            fit = scan.grid[1] - np.array([[0, 0, x0 - w / 2 + left], [0, 0, y0 - h / 2 + top]])
+            report(f'Scale {scan.scale:.2f}, mini-map read {scan.reads[1]} of {sum(scan.reads)} times')
+            where = []
+            for n, (r, c, img) in enumerate(tiles(frames)):
+                if n < 60:
+                    hot.live(ident, np.asarray(img), 40 + n)
+                    where.append(f'{40 + n}=r{r}c{c}')
+            report('Joined map: ' + ' '.join(where))
+            report('Tile to pixel ' + ' '.join(f'{v:.4f}' for v in fit.ravel()))
         report(f'Packing {len(frames)} screenshots into a ZIP')
         hot.send_zip(ident, pack(frames, seen, bundle))
         note = f'{len(frames)} screenshots in {took // 60} min {took % 60} s.'

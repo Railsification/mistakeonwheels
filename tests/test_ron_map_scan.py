@@ -28,6 +28,8 @@ scan = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scan)
 
 W, H = 600, 960
+find_box = scan.mini_box
+scan.mini_box = lambda rgb, tall=None: None      # the simulated tablet has no mini-map
 
 
 class FakeTablet:
@@ -548,6 +550,36 @@ class Numbers(unittest.TestCase):
             d.watch_clock(self.page(real, 1, 1, text), now)
         self.assertEqual(d.learned, {'5', '8'})
         self.assertEqual(d.coordinates(self.page(real, 585, 858)), (585, 858))
+
+
+
+class MiniMap(unittest.TestCase):
+    def setUp(self):
+        self.old, scan.mini_box = scan.mini_box, find_box
+
+    def tearDown(self):
+        scan.mini_box = self.old
+
+    def screen(self, x, y, tall, seed=1):
+        from PIL import ImageDraw
+        img = np.random.default_rng(seed).integers(90, 200, (1920, 1200, 3)).astype(np.uint8)
+        img = Image.fromarray(img)
+        ImageDraw.Draw(img).rounded_rectangle([x - tall * .295 - 2, y - tall / 2 - 2, x + tall * .295 + 2, y + tall / 2 + 2],
+                                              9, outline=(255, 255, 255), width=5)
+        return np.asarray(img)
+
+    def test_finds_the_view_box(self):
+        for x, y, tall in ((968, 145, 92), (992, 40, 92), (845, 125, 112), (1090, 130, 62), (968, 226, 92)):
+            at = find_box(self.screen(x, y, tall), tall if y < 60 else None)   # Ron knows the size before he gets near the top
+            self.assertIsNotNone(at, (x, y, tall))
+            for got, want in zip(at, (x, y, tall)):
+                self.assertLess(abs(got - want), 3.1, (x, y, tall, at))
+            self.assertIsNotNone(find_box(self.screen(x, y, tall), at[2]))
+
+    def test_no_box_is_none(self):
+        self.assertIsNone(find_box(np.random.default_rng(2).integers(0, 255, (1920, 1200, 3)).astype(np.uint8)))
+        self.assertIsNone(find_box(np.full((1920, 1200, 3), 255, np.uint8)))
+        self.assertIsNone(find_box(np.zeros((960, 600, 3), np.uint8)))
 
 
 if __name__ == '__main__':
