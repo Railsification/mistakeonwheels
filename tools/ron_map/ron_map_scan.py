@@ -41,7 +41,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.13.1'
+__version__ = '1.14.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -95,7 +95,7 @@ class Tablet:
             self.env['ADB_VENDOR_KEYS'] = ':'.join(keys)
         self.keys = len(keys)
         self.drag_ok, self.fingers, self.size = True, None, (1200, 1920)
-        self.digits, self.state = Digits(), None
+        self.digits, self.state, self.wants_fast = Digits(), None, False
         # An adb server we start is always stopped again, so Ron starts his own his own way.
         self.ours = not server_running(self.env)
 
@@ -131,6 +131,7 @@ class Tablet:
         """Turn on fast touches. False keeps the slow way, which still works."""
         try:
             self.fingers = Fingers(self)
+            self.wants_fast = True
         except (TabletError, OSError, ValueError) as e:
             self.fingers = None
             say('fast touch is not available:', e)
@@ -196,7 +197,7 @@ class Tablet:
         return not seen or GAME in seen
 
     def screen(self):
-        raw = self.call('exec-out', 'screencap')
+        raw = self.call('exec-out', 'screencap', timeout=12)
         if len(raw) > 16:
             w, h, fmt = np.frombuffer(raw[:12], '<u4')
             self.size = (int(w), int(h)) if w < 10000 and h < 10000 else self.size
@@ -230,6 +231,45 @@ class Tablet:
         """The X and Y the game itself prints at the bottom of the map, or None. Other states do not count."""
         tile = self.digits.coordinates(rgb)
         return tile if not self.state or self.digits.state in (None, self.state) else None
+
+    def again(self, work):
+        """Do it, and when adb stops answering, bring adb back and carry on from the same spot."""
+        for n in range(5):
+            try:
+                return work()
+            except TabletError as e:
+                if n == 4:
+                    raise
+                say('adb dropped out, bringing it back:', e)
+                fast = bool(self.fingers) or self.wants_fast
+                if self.fingers:
+                    self.fingers.close()
+                    self.fingers = None
+                time.sleep(2 + 3 * n)
+                self.revive(n)
+                time.sleep(2)
+                try:
+                    self.connect()
+                    if fast:
+                        self.touch()
+                except TabletError as bad:
+                    say('not back yet:', bad)
+
+    def press(self, x, y):
+        if not (self.fingers and self.finger([(x, y, x + 1, y + 1)], .08, .02)):
+            self.call('shell', f'input tap {int(x)} {int(y)}')
+
+    def plain_map(self, rgb):
+        """The overview's Resources filter paints the land green over the territories. Switch it back to Threats."""
+        h, w = rgb.shape[:2]
+
+        def ticked(y):
+            p = rgb[int(h * (y - .011)):int(h * (y + .011)), int(w * .068):int(w * .103)].astype(int)
+            return float(((p[..., 1] > 170) & (p[..., 0] < 145) & (p[..., 2] < 145)).mean()) > .06
+        if not ticked(.158):
+            return False
+        self.press(w * .0855, h * (.158 if ticked(.119) else .119))
+        return True
 
     def my_city(self, rgb):
         """Press the game's My City arrow if it is showing: a blue disc, always in the same place."""
@@ -717,7 +757,8 @@ class Scan:
         pass
 
     def look(self):
-        rgb = self.t.screen()
+        again = getattr(self.t, 'again', lambda work: work())
+        rgb = again(self.t.screen)
         view = small(rgb)
         if self.mini:            # buttons and the event bubble stay put while the map moves, so they must not count
             h, w = view.shape
@@ -752,6 +793,13 @@ class Scan:
             tried.append(str(at[2]) if at else 'x')
             if at and MINI_TALL[0] <= at[2] <= MINI_TALL[1]:
                 self.mini, self.tall = (at[0], at[1]), at[2]
+                plain = getattr(self.t, 'plain_map', None)
+                for _ in range(3):
+                    if not plain or not plain(self.rgb):
+                        break
+                    self.sleep(1.5)
+                    self.rgb, self.view = self.look()
+                self.shown(self.rgb)
                 self.report(f'State overview ready, box {" ".join(tried)}')
                 return True
             if tried[-10:] == ['x'] * 10:       # fully out by now, and still no mini-map
@@ -945,7 +993,8 @@ class Scan:
                 fx, fy = min(fx, amount), min(fy, amount)
             px, py = min(fx / self.gain[0], .74 * w), min(fy / self.gain[1], .48 * h)
             cx, cy = w * (.5 if dx else .42) + random.uniform(-.02, .02) * w, h * (.5 if dx else .45) + random.uniform(-.02, .02) * h
-            self.t.swipe(cx + dx * px / 2, cy + dy * py / 2, cx - dx * px / 2, cy - dy * py / 2, random.randint(750, 1050))
+            getattr(self.t, 'again', lambda work: work())(lambda: self.t.swipe(
+                cx + dx * px / 2, cy + dy * py / 2, cx - dx * px / 2, cy - dy * py / 2, random.randint(750, 1050)))
             want = np.array([self.pos[0] + dx * px * self.gain[0], self.pos[1] + dy * py * self.gain[1]])
             now = None
             for wait in (random.uniform(.35, .5), .5, 1, 2):

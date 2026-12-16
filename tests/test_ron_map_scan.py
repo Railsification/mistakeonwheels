@@ -576,6 +576,39 @@ class MiniMap(unittest.TestCase):
                 self.assertLess(abs(got - want), 3.1, (x, y, tall, at))
             self.assertIsNotNone(find_box(self.screen(x, y, tall), at[2]))
 
+    def test_adb_dropping_out_does_not_end_the_scan(self):
+        t = scan.Tablet.__new__(scan.Tablet)
+        t.fingers, t.wants_fast, calls = None, False, []
+        t.revive, t.connect = (lambda n: calls.append(n)), (lambda: calls.append('connect'))
+        old, scan.time.sleep = scan.time.sleep, lambda s: None
+        try:
+            tries = iter([scan.TabletError('gone'), scan.TabletError('gone'), 'picture'])
+
+            def work():
+                got = next(tries)
+                if isinstance(got, Exception):
+                    raise got
+                return got
+            self.assertEqual(t.again(work), 'picture')
+            self.assertEqual(calls, [0, 'connect', 1, 'connect'])
+
+            def dead():
+                raise scan.TabletError('gone')
+            self.assertRaises(scan.TabletError, t.again, dead)
+        finally:
+            scan.time.sleep = old
+
+    def test_resources_filter_is_switched_off(self):
+        t, pressed = scan.Tablet.__new__(scan.Tablet), []
+        t.press = lambda x, y: pressed.append((round(x), round(y)))
+        page = np.full((1920, 1200, 3), 40, np.uint8)
+        page[215:240, 92:115] = (60, 220, 60)                  # Threats ticked: leave it
+        self.assertFalse(t.plain_map(page))
+        page[215:240, 92:115] = 40
+        page[290:315, 92:115] = (60, 220, 60)                  # Resources ticked: go back to Threats
+        self.assertTrue(t.plain_map(page))
+        self.assertEqual(pressed, [(103, 228)])
+
     def test_no_box_is_none(self):
         self.assertIsNone(find_box(np.random.default_rng(2).integers(0, 255, (1920, 1200, 3)).astype(np.uint8)))
         self.assertIsNone(find_box(np.full((1920, 1200, 3), 255, np.uint8)))
