@@ -41,7 +41,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.15.0'
+__version__ = '1.16.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -674,6 +674,8 @@ MINI = (968.2, 128.6, 130.2, 98.4)      # centre of the state's diamond, half it
 MINI_AREA = (740, 1200, 0, 290)         # where the box can be: left, right, top, bottom
 MINI_TALL = (86, 103)                   # box height at the zoom that fills every territory with its colour
 
+NODE_TALL = (62, 74)                     # box height at the zoom that shows alliance resource nodes
+
 
 def mini_box(rgb, tall=None, score_too=False):
     """(x, y, height) of the view box on the mini-map, or None. Give its height once known."""
@@ -757,7 +759,7 @@ class Scan:
         self.scrolled, self.told, self.doing, self.moves = False, time.time(), '', 0
         self.pinches, self.need, self.walked, self.reads = [], 0, 0, [0, 0]
         self.fast, self.mini, self.tall, self.scale = False, None, 0, 0
-        self.free, self.away, self.at, self.fit = False, False, None, ''
+        self.free, self.away, self.at, self.fit, self.panel = False, False, None, '', False
         self.gain = [1.0, 1.0]       # how far the map moves for each pixel of finger, sideways and up/down
         self.seen, self.grid, self.checked, self.shrink = [], None, 0, 1
         self.reach, self.blind, self.unsure, self.log, self.zooms = .42, 0, False, [], 0
@@ -775,7 +777,8 @@ class Scan:
         if self.mini:            # buttons and the event bubble stay put while the map moves, so they must not count
             h, w = view.shape
             calm = view.mean()
-            for x0, y0, x1, y1 in ((.10, .465, .24, .57), (.34, .715, .67, .76), (.76, .715, .90, .76)):
+            for x0, y0, x1, y1 in ((.10, .465, .24, .57), (.34, .715, .67, .76), (.76, .715, .90, .76)) + (
+                    ((.10, .22, .35, .30), (.10, .61, .24, .71)) if self.panel else ()):
                 view[int((y0 - .22) / .54 * h):int(np.ceil((y1 - .22) / .54 * h)), int((x0 - .1) / .8 * w):int(np.ceil((x1 - .1) / .8 * w))] = calm
         return rgb, view
 
@@ -923,26 +926,58 @@ class Scan:
                 return
             tile = (step(False) or (None, 0))[0]
 
-    def nodes(self):
-        """Look at Ron's own land at every zoom with the Resources filter on, to learn where nodes are drawn."""
+    def nodes(self, route):
+        """Photograph the land along a route of map tiles at the zoom that shows every alliance resource node."""
         self.start()
         if not self.mini:
             raise Lost('The state overview did not open' + self.story(), [('What Ron was looking at', self.rgb)])
         self.mini = None
-        steps = [f'start:{self.tall}']
         if self.t.resource_map(self.rgb):
             self.sleep(2)
-        for out, count in ((True, 4), (False, 18)):
-            for _ in range(count):
-                if not self.t.zoom(out):
-                    break
-                self.sleep(random.uniform(1.0, 1.3))
-                tile = self.snap('out' if out else 'in')
-                at = mini_box(self.rgb)
-                steps.append(('o' if out else 'i') + (str(at[2]) if at else '-') + (f'@{tile[0]}:{tile[1]}' if tile else ''))
-        self.report('Zoom steps with resources on: ' + ' '.join(steps))
-        self.overview()                  # leaves the Threats filter on, the way Ron had it
-        return 'Checked which zoom shows the resource nodes.'
+        tried, at = [], None
+        for _ in range(14):
+            self.rgb, self.view = self.look()
+            at = mini_box(self.rgb)
+            tried.append(str(at[2]) if at else 'x')
+            if at and NODE_TALL[0] <= at[2] <= NODE_TALL[1]:
+                break
+            if not self.t.zoom(bool(at) and at[2] < NODE_TALL[0]):
+                break
+            self.sleep(random.uniform(1.0, 1.3))
+        if not at or not NODE_TALL[0] <= at[2] <= NODE_TALL[1]:
+            raise Lost('The resource node zoom was not found, box ' + ' '.join(tried), [('What Ron was looking at', self.rgb)])
+        self.mini, self.tall, self.seen, self.grid, self.panel = (at[0], at[1]), at[2], [], None, True
+        self.rgb, self.view = self.look()
+        self.shown(self.rgb)
+        self.report('Resource nodes are showing, box ' + ' '.join(tried))
+        self.doing = 'Getting his bearings'
+        self.locate()
+        for dx, dy in ((-1, 0), (0, 1), (-1, 0), (0, 1), (0, -1), (1, 0)):
+            self.move(dx, dy)
+            self.locate()
+        if self.grid is None:
+            raise Lost('The mini-map could not be read' + self.story(), [('What Ron was looking at', self.rgb)])
+        self.reach, self.free = .5, True
+        stops = []
+        for line in route:
+            for a, b in zip(line, line[1:] or line):
+                n = max(1, int(np.ceil(max(abs(b[0] - a[0]), abs(b[1] - a[1])) / 40)))
+                stops += [(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(n)]
+            stops.append(tuple(line[-1]))
+        done = []
+        for n, p in enumerate(stops):
+            if any(max(abs(p[0] - q[0]), abs(p[1] - q[1])) < 18 for q in done):
+                continue                       # two roads share this bit
+            self.doing = f'Following the roads, stop {n + 1} of {len(stops)}'
+            spot = lambda p=p: self.grid[1] @ np.array([*p, 1.0])
+            self.go(lambda: spot()[0], lambda: spot()[1])
+            self.keep()
+            done.append(p)
+        if not self.frames:
+            raise Lost('No pictures were kept' + self.story(), [('What Ron was looking at', self.rgb)])
+        self.report(f'Matching up {len(self.frames)} pictures')
+        self.settle()
+        return self.frames
 
     def story(self):
         h, w = self.rgb.shape[:2]
@@ -1250,7 +1285,7 @@ class Scan:
         img.save(path, quality=80 if self.shrink > .6 else 72)
         if len(self.frames) > 500:
             self.frames[-500]['view'] = None     # long finished; saves memory on a big map
-        self.frames.append({'clear': bool(self.mini), 'at': self.at, 'x': self.pos[0], 'y': self.pos[1], 'path': path, 'view': self.view.astype(np.uint8),
+        self.frames.append({'clear': (2 if self.panel else 1) if self.mini else 0, 'at': self.at, 'x': self.pos[0], 'y': self.pos[1], 'path': path, 'view': self.view.astype(np.uint8),
                             'w': x1 - x0, 'h': y1 - y0})
 
     def full(self):
@@ -1444,7 +1479,9 @@ def mosaic(frames, box, scale):
         with Image.open(f['path']) as im:
             im = im.resize((max(1, round(f['w'] * scale)), max(1, round(f['h'] * scale))))
             a, b = round(im.width * .175), round(im.width * .8375)
-            out.paste(im.crop((a, 0, b, round(im.height * .9))), (round((f['x'] - x0) * scale) + a, round((f['y'] - y0) * scale)))
+            lid = round(im.height * .14) if f['clear'] == 2 else 0         # the Resources panel is taller
+            out.paste(im.crop((a, lid, b, round(im.height * .9))),
+                      (round((f['x'] - x0) * scale) + a, round((f['y'] - y0) * scale) + lid))
     return out
 
 
@@ -1614,7 +1651,7 @@ def show(hot, ident, e):
             say('could not show the screen:', bad)
 
 
-def do_job(hot, ident, tablet=None, sleep=time.sleep, kind=None):
+def do_job(hot, ident, tablet=None, sleep=time.sleep, route=None):
     folder = Path(os.environ.get('STATE_DIRECTORY', str(STATE))) / 'frames'
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
@@ -1648,7 +1685,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep, kind=None):
             scan.started = lambda rgb: seen.append(('Starting view', rgb))
             scan.shown = lambda rgb: hot.live(ident, rgb, next(looks))
             try:
-                frames = scan.run() if kind != 'nodes' else scan.nodes()
+                frames = scan.nodes(route) if route else scan.run()
                 break
             except Lost as e:
                 if go == 2 or not scan.scrolled or isinstance(e, TooClose):
@@ -1659,9 +1696,6 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep, kind=None):
                 for old in folder.glob('*.jpg'):
                     old.unlink()
                 report('Lost his place, starting over')
-        if kind == 'nodes':
-            end = 'completed', frames
-            return
         took = int(time.time() - scan.began)
         if scan.mini:
             x0, y0 = min(f['x'] for f in frames), min(f['y'] for f in frames)
@@ -1755,7 +1789,7 @@ def main():
                 checked = time.time()
                 update()
             if job:
-                do_job(hot, job['id'], kind=job.get('kind'))
+                do_job(hot, job['id'], route=job.get('route'))
                 checked = 0.0   # a fix may be waiting on GitHub
         except (OSError, ValueError) as e:
             if str(e) != fault:

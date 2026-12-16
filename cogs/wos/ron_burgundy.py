@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.11.0'
+__version__ = '1.11.1'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -12,6 +12,7 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 /ron chat_recent work in every configured guild, and one shared tablet job queue
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
+v1.11.1: `!ron map nodes` photographs the land along MAP_NODE_ROUTE at the zoom that shows resource nodes.
 v1.11.0: `!ron map nodes` looks for alliance resource nodes.
 v1.10.8: needs scanner 1.14.0, which survives adb dropping out mid-scan.
 v1.10.7: needs scanner 1.13.1, which goes back for gaps in the map.
@@ -89,7 +90,15 @@ MAP_RECOVER_TIME = timedelta(seconds=100)   # give Ron's own navigation this lon
 MAP_QUEUE_LIMIT = timedelta(minutes=15)   # nobody collected it
 MAP_SILENT_LIMIT = timedelta(minutes=12)  # scanner went quiet
 MAP_MAX_RECOVERIES = 3
-MAP_SCANNER_MIN = '1.15.0'                # a scan on anything older restarts on the newer scanner
+MAP_SCANNER_MIN = '1.16.0'                # a scan on anything older restarts on the newer scanner
+# State tiles: APX roads, hive and planned roads in state 2222 (December 2026).
+MAP_NODE_ROUTE = [
+ [[500, 490], [530, 492]], [[500, 490], [463, 484], [415, 485], [370, 504], [315, 524], [312, 569], [335, 594], [340, 650], [360, 700]],
+ [[500, 480], [460, 450], [402, 386], [350, 341], [300, 319], [240, 254], [175, 199], [145, 146]], [[175, 199], [145, 235]],
+ [[374, 350], [414, 308], [438, 270]], [[449, 420], [519, 350], [588, 330]],
+ [[901, 467], [865, 409], [845, 394], [857, 346], [780, 250], [820, 206], [867, 195], [867, 145]], [[787, 205], [779, 147]],
+ [[901, 467], [950, 474], [1005, 519], [1012, 574], [1060, 664], [1085, 700], [1067, 740]],
+]
 MAP_RETRY_WINDOW = timedelta(hours=6)     # a newer scanner may retry a scan that failed this recently
 MAP_IMAGE_MAX = 8 * 1024 * 1024
 MAP_ZIP_MAX = 250 * 1024 * 1024           # the Railway volume is 500 MB
@@ -2277,7 +2286,9 @@ class RonBurgundyCog(commands.Cog):
      save_global_json(MAP_DATA, m)
    ready = (m.get('state') == 'queued' and not m.get('stop') and after is not None and after <= now
             and not self._map_monitor_on() and not self._active_tablet_job('monitor_control'))
-   job = {'id': m['id'], 'kind': m.get('kind', 'map')} if ready else None
+   job = {'id': m['id']} if ready else None
+   if job and m.get('kind') == 'nodes':
+    job['route'] = MAP_NODE_ROUTE
   return web.json_response({'job': job, 'latest': self._map_latest()})
 
  async def map_status(self, request):

@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.5.4'
+__version__ = '1.5.5'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -889,7 +889,7 @@ class MapScanTests(RonCogTests):
         poll(ron.MAP_SCANNER_MIN)
         self.assertEqual(self.cog._map_read()['state'], 'queued')
         self.assertEqual(self.cog._map_read()['kind'], 'nodes')
-        self.assertEqual(poll(ron.MAP_SCANNER_MIN)['kind'], 'nodes')
+        self.assertEqual(poll(ron.MAP_SCANNER_MIN)['route'], ron.MAP_NODE_ROUTE)
         m = self.cog._map_read(); m['state'] = 'completed'; self.cog._map_save(m)
         self.assertIsNone(poll(ron.MAP_SCANNER_MIN))
         self.assertIsNone(poll('99.0.0'))
