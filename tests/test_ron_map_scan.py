@@ -621,6 +621,16 @@ class MiniMap(unittest.TestCase):
         self.assertTrue(t.my_city(page))
         self.assertEqual(len(pressed), 1)
 
+    def test_white_label_does_not_steal_the_box(self):
+        page = self.screen(960, 150, 62).copy()
+        other = self.screen(900, 110, 62)
+        hit = np.abs(other.astype(int) - 255).max(2) == 0
+        page[hit] = 255                                        # a second, equally good box
+        for near, want in (((962, 148), (960, 150)), ((898, 113), (900, 110))):
+            at = find_box(page, 62, near=near)
+            self.assertLess(max(abs(at[0] - want[0]), abs(at[1] - want[1])), 2)
+        self.assertIsNone(find_box(self.screen(960, 150, 62), 62, near=(880, 100)))
+
     def test_no_box_is_none(self):
         self.assertIsNone(find_box(np.random.default_rng(2).integers(0, 255, (1920, 1200, 3)).astype(np.uint8)))
         self.assertIsNone(find_box(np.full((1920, 1200, 3), 255, np.uint8)))

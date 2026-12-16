@@ -41,7 +41,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.17.0'
+__version__ = '1.17.1'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -685,7 +685,7 @@ NODE_SCALE = 113.8                       # screen pixels for each mini-map pixel
 NODE_TALL = (59, 70)                     # box height at the zoom that shows alliance resource nodes
 
 
-def mini_box(rgb, tall=None, score_too=False):
+def mini_box(rgb, tall=None, score_too=False, near=None):
     """(x, y, height) of the view box on the mini-map, or None. Give its height once known."""
     h, w = rgb.shape[:2]
     x0, x1, y0, y1 = MINI_AREA
@@ -720,6 +720,10 @@ def mini_box(rgb, tall=None, score_too=False):
                               line(c, 9, t - 2 * c, 3), line(c, wide - 7, t - 2 * c, 3)])
             seen = (~np.isnan(edges)).sum(0)
             score = np.where(seen >= 3, np.nansum(np.nan_to_num(edges) - np.nan_to_num(inner), 0) / np.maximum(seen, 1), 0)
+            if near:                        # one swipe only moves the box a little; white labels elsewhere are not it
+                gx = np.abs(np.arange(nw) + 2 + wide / 2 + x0 - near[0]) < 14
+                gy = np.abs(np.arange(nh) + 2 + t / 2 - pad - near[1]) < 14
+                score = np.where(gy[:, None] & gx[None, :], score, 0)
             k = int(score.argmax())
             if score.flat[k] > best[0]:
                 y, x = divmod(k, nw)
@@ -1051,7 +1055,7 @@ class Scan:
         """Where the mini-map says this view is. Next door the mini-map shows the other state, so allow for that."""
         if self.panel and getattr(self.t, 'abroad', lambda rgb: False)(self.rgb):
             raise Lost('Ron crossed into the state next door' + self.story(), [('What Ron was looking at', self.rgb)])
-        at = mini_box(self.rgb, self.tall)
+        at = mini_box(self.rgb, self.tall, near=self.at) if self.panel else mini_box(self.rgb, self.tall)
         self.reads[bool(at)] += 1
         if not at:
             return None
@@ -1092,6 +1096,9 @@ class Scan:
             went = ((now[0] - self.pos[0]) * dx + (now[1] - self.pos[1]) * dy)
             self.log.append(f'{went:.0f}px')
             self.pos = now
+            if self.panel and went > 60:                        # learn how far this tablet's swipes really carry
+                k = 0 if dx else 1
+                self.gain[k] = min(2.5, max(.35, .5 * self.gain[k] + .5 * went / (px if dx else py)))
             if went > .25 * (px * self.gain[0] if dx else py * self.gain[1]):
                 return True
         return False
@@ -1340,7 +1347,7 @@ class Scan:
         for _ in range(1500):
             gaps = [((v() if callable(v) else v) - p) if v is not None else 0 for v, p in zip((x, y), self.pos)]
             k = 0 if abs(gaps[0]) > abs(gaps[1]) else 1
-            if abs(gaps[k]) < 90:
+            if abs(gaps[k]) < (200 if self.panel else 90):      # a node picture covers 900 pixels, so near is fine
                 return True
             step = [0, 0]
             step[k] = 1 if gaps[k] > 0 else -1

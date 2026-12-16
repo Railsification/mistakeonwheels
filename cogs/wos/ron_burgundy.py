@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.11.3'
+__version__ = '1.11.4'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -12,6 +12,7 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 /ron chat_recent work in every configured guild, and one shared tablet job queue
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
+v1.11.4: needs scanner 1.17.1, which is not fooled by white map labels.
 v1.11.3: needs scanner 1.17.0, which cannot drift into the next state while looking for nodes.
 v1.11.2: needs scanner 1.16.1, which goes one zoom step closer for the nodes.
 v1.11.1: `!ron map nodes` photographs the land along MAP_NODE_ROUTE at the zoom that shows resource nodes.
@@ -92,7 +93,7 @@ MAP_RECOVER_TIME = timedelta(seconds=100)   # give Ron's own navigation this lon
 MAP_QUEUE_LIMIT = timedelta(minutes=15)   # nobody collected it
 MAP_SILENT_LIMIT = timedelta(minutes=12)  # scanner went quiet
 MAP_MAX_RECOVERIES = 3
-MAP_SCANNER_MIN = '1.17.0'                # a scan on anything older restarts on the newer scanner
+MAP_SCANNER_MIN = '1.17.1'                # a scan on anything older restarts on the newer scanner
 # State tiles: APX roads, hive and planned roads in state 2222 (December 2026).
 MAP_NODE_ROUTE = [
  [[500, 490], [530, 492]], [[500, 490], [463, 484], [415, 485], [370, 504], [315, 524], [312, 569], [335, 594], [340, 650], [360, 700]],
