@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.5.1'
+__version__ = '1.5.2'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -947,7 +947,8 @@ class MapScanTests(RonCogTests):
             web = ron.web
             app = web.Application(client_max_size=96 * 1024)
             app.add_routes([web.get('/ron/map/next', self.cog.map_next), web.post('/ron/map/status', self.cog.map_status),
-                            web.post('/ron/map/zip', self.cog.map_zip), web.get('/ron/map/file/{name}', self.cog.map_file)])
+                            web.post('/ron/map/zip', self.cog.map_zip),
+                            web.post('/ron/map/image', self.cog.map_image), web.get('/ron/map/file/{name}', self.cog.map_file)])
             runner = web.AppRunner(app); await runner.setup()
             site = web.TCPSite(runner, '127.0.0.1', 0); await site.start()
             sim.scan.ZIP_PART = 200_000                       # many parts
@@ -967,7 +968,8 @@ class MapScanTests(RonCogTests):
                         return getattr(e, 'code', None)
                 name = self.cog._map_read()['zip']['name']
                 self.downloads = (get('/ron/map/file/' + name), get('/ron/map/file/map-' + '0' * 40 + '.zip'),
-                                  get('/ron/map/file/..%2Fron_map_scan.json'), get('/ron/map/file/'))
+                                  get('/ron/map/file/..%2Fron_map_scan.json'), get('/ron/map/file/'),
+                                  get('/ron/map/file/' + self.cog._map_read()['view']))
                 hot.key = 'wrong'
                 try:
                     hot.call('/ron/map/next')
@@ -983,7 +985,7 @@ class MapScanTests(RonCogTests):
         with zipfile.ZipFile(io.BytesIO(posted[0][1].fp.read())) as z:
             self.assertIsNone(z.testzip())
             self.assertIn('map-whole.jpg', z.namelist())
-        self.assertEqual(self.downloads, (200, 404, 404, 404))
+        self.assertEqual(self.downloads, (200, 404, 404, 404, 200))
         self.assertIn('Map scan finished', posted[-1][0])
 
 

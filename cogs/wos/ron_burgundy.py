@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.10.2'
+__version__ = '1.10.3'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -12,6 +12,7 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 /ron chat_recent work in every configured guild, and one shared tablet job queue
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
+v1.10.3: the map scanner's latest view of the tablet is kept as one picture behind a private link in the bot log.
 v1.10.2: map scans hand over to scanner 1.10.0, which reads the map coordinates without tesseract.
 v1.10.1: a scan running on a scanner older than MAP_SCANNER_MIN is handed over to the newer one.
 v1.10.0: a map scan ends with ONE message and one ZIP (attached when small enough, otherwise a private
@@ -82,7 +83,7 @@ MAP_RECOVER_TIME = timedelta(seconds=100)   # give Ron's own navigation this lon
 MAP_QUEUE_LIMIT = timedelta(minutes=15)   # nobody collected it
 MAP_SILENT_LIMIT = timedelta(minutes=12)  # scanner went quiet
 MAP_MAX_RECOVERIES = 3
-MAP_SCANNER_MIN = '1.10.0'                # a scan on anything older restarts on the newer scanner
+MAP_SCANNER_MIN = '1.10.1'                # a scan on anything older restarts on the newer scanner
 MAP_RETRY_WINDOW = timedelta(hours=6)     # a newer scanner may retry a scan that failed this recently
 MAP_IMAGE_MAX = 8 * 1024 * 1024
 MAP_ZIP_MAX = 250 * 1024 * 1024           # the Railway volume is 500 MB
@@ -2321,6 +2322,14 @@ class RonBurgundyCog(commands.Cog):
    ident = m.get('id')
    if not ident or request.query.get('id') != ident or m.get('state') != 'running':
     raise web.HTTPBadRequest(text='No such scan')
+   if name == 'live.jpg':          # what the tablet shows now: one file, replaced each time, never posted
+    view = m.get('view')
+    if not view:
+     view = m['view'] = 'view-' + secrets.token_hex(20) + '.jpg'
+     self._map_save(m)
+     info(f"Ron map scan: tablet view https://{str(getattr(request, 'host', '') or '')[:200]}/ron/map/file/{view}")
+    (self._map_folder() / view).write_bytes(data)
+    return web.json_response({'ok': True})
    if name in m['posted']:
     return web.json_response({'ok': True})
    if (ident, name) in self._map_posting:
@@ -2345,7 +2354,7 @@ class RonBurgundyCog(commands.Cog):
  def _map_tidy(self, keep=None, now=None):
   now = (now or datetime.now(timezone.utc)).timestamp()
   for f in self._map_folder().iterdir():
-   if f.name != keep and (keep is not None or now - f.stat().st_mtime > MAP_ZIP_KEEP.total_seconds()):
+   if f.name != keep and ((keep is not None and f.suffix == '.zip') or now - f.stat().st_mtime > MAP_ZIP_KEEP.total_seconds()):
     f.unlink(missing_ok=True)
 
  async def map_zip(self, request):
@@ -2390,6 +2399,8 @@ class RonBurgundyCog(commands.Cog):
   """Download by its unguessable name. No listing, no other files."""
   name = request.match_info.get('name', '')
   path = self._map_folder() / name
+  if re.fullmatch(r'view-[0-9a-f]{40}\.jpg', name) and path.is_file():
+   return web.FileResponse(path, headers={'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store'})
   if not re.fullmatch(r'map-[0-9a-f]{40}\.zip', name) or not path.is_file():
    raise web.HTTPNotFound()
   return web.FileResponse(path, headers={'Content-Disposition': 'attachment; filename="ron-map.zip"',

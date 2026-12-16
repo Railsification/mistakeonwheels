@@ -116,6 +116,9 @@ class FakeHot:
         self.states.append((state, detail))
         return {'stop': self.stop_after is not None and len(self.states) >= self.stop_after}
 
+    def live(self, ident, rgb):
+        self.views = getattr(self, 'views', 0) + 1
+
     def send_zip(self, ident, path):
         with zipfile.ZipFile(path) as z:
             assert z.testzip() is None

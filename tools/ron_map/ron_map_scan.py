@@ -40,7 +40,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.10.0'
+__version__ = '1.10.1'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1061,6 +1061,14 @@ class HotBot:
                     return {}
                 time.sleep(wait)
 
+    def live(self, ident, rgb):
+        """What the tablet shows right now. HotBot keeps only the newest; missing one does not matter."""
+        try:
+            self.call('/ron/map/image?' + urllib.parse.urlencode({'id': ident, 'name': 'live.jpg'}),
+                      jpeg(Image.fromarray(rgb)), 'image/jpeg', timeout=20)
+        except (OSError, ValueError) as e:
+            say('live view not delivered:', e)
+
     def send_zip(self, ident, path):
         size = path.stat().st_size
         parts = max(1, -(-size // ZIP_PART))
@@ -1125,12 +1133,17 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
     bundle, seen, frames = folder.parent / 'ron-map.zip', [], []
+    scan, shown = None, 0.0
     bundle.unlink(missing_ok=True)
 
     def report(text):
         say(text)
         if hot.status(ident, 'running', text).get('stop'):
             raise Stopped
+        nonlocal shown
+        if getattr(scan, 'rgb', None) is not None and time.monotonic() - shown > 25:
+            shown = time.monotonic()
+            hot.live(ident, scan.rgb)
     try:
         report('Connecting to the tablet')
         tablet = tablet or Tablet()
