@@ -41,7 +41,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.16.0'
+__version__ = '1.16.1'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -674,7 +674,7 @@ MINI = (968.2, 128.6, 130.2, 98.4)      # centre of the state's diamond, half it
 MINI_AREA = (740, 1200, 0, 290)         # where the box can be: left, right, top, bottom
 MINI_TALL = (86, 103)                   # box height at the zoom that fills every territory with its colour
 
-NODE_TALL = (62, 74)                     # box height at the zoom that shows alliance resource nodes
+NODE_TALL = (59, 70)                     # box height at the zoom that shows alliance resource nodes
 
 
 def mini_box(rgb, tall=None, score_too=False):
