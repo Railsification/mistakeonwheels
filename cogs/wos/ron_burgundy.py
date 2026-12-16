@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.10.8'
+__version__ = '1.11.0'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -12,6 +12,7 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 /ron chat_recent work in every configured guild, and one shared tablet job queue
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
+v1.11.0: `!ron map nodes` looks for alliance resource nodes.
 v1.10.8: needs scanner 1.14.0, which survives adb dropping out mid-scan.
 v1.10.7: needs scanner 1.13.1, which goes back for gaps in the map.
 v1.10.6: a map scan finished by a scanner that is now too old is done again by the newer one, once.
@@ -88,7 +89,7 @@ MAP_RECOVER_TIME = timedelta(seconds=100)   # give Ron's own navigation this lon
 MAP_QUEUE_LIMIT = timedelta(minutes=15)   # nobody collected it
 MAP_SILENT_LIMIT = timedelta(minutes=12)  # scanner went quiet
 MAP_MAX_RECOVERIES = 3
-MAP_SCANNER_MIN = '1.14.0'                # a scan on anything older restarts on the newer scanner
+MAP_SCANNER_MIN = '1.15.0'                # a scan on anything older restarts on the newer scanner
 MAP_RETRY_WINDOW = timedelta(hours=6)     # a newer scanner may retry a scan that failed this recently
 MAP_IMAGE_MAX = 8 * 1024 * 1024
 MAP_ZIP_MAX = 250 * 1024 * 1024           # the Railway volume is 500 MB
@@ -2206,7 +2207,7 @@ class RonBurgundyCog(commands.Cog):
    if expire_stale_jobs(b):
     self._save(b, gid)
 
- async def _map_start(self, guild_id, channel_id):
+ async def _map_start(self, guild_id, channel_id, kind='map'):
   async with self._lock:
    m = self._map_read()
    if m.get('state') in MAP_ACTIVE:
@@ -2221,11 +2222,13 @@ class RonBurgundyCog(commands.Cog):
    m = {'id': 'map_' + secrets.token_hex(12), 'guild_id': int(guild_id), 'channel_id': int(channel_id),
         'state': 'queued', 'detail': 'Waiting for the tablet', 'created_utc': utcnow(),
         'offered_after': utcnow(), 'restore': was_on, 'monitor_touched': False, 'recoveries': 0,
-        'posted': [], 'stop': False, 'notify': False, 'scanner_seen': m.get('scanner_seen'),
+        'posted': [], 'stop': False, 'notify': False, 'scanner_seen': m.get('scanner_seen'), 'kind': kind,
         'scanner': m.get('scanner', 'ron-map-scan/1.0.0')}
    if was_on and not self._map_monitor(m, False):
     return 'A Monitor change is already waiting for the Pi. Try again in a minute.'
    self._map_save(m)
+  if kind == 'nodes':
+   return 'Resource node scan queued. `!ron map status` shows progress.'
   return ('Map scan queued. ' + ('Ron pauses his other jobs, scrolls' if was_on else 'Ron scrolls')
           + ' the whole map and sends one ZIP here at the end. `!ron map status` shows progress.')
 
@@ -2266,13 +2269,15 @@ class RonBurgundyCog(commands.Cog):
      if self._map_monitor_on():
       self._expire_everywhere()
       self._map_monitor(m, False)
+     if outdated:
+      m['kind'] = 'nodes'     # the map itself is done; only the resource nodes are still missing
      info('Ron map scan: retrying with ' + agent)
      self._map_save(m)
     else:
      save_global_json(MAP_DATA, m)
    ready = (m.get('state') == 'queued' and not m.get('stop') and after is not None and after <= now
             and not self._map_monitor_on() and not self._active_tablet_job('monitor_control'))
-   job = {'id': m['id']} if ready else None
+   job = {'id': m['id'], 'kind': m.get('kind', 'map')} if ready else None
   return web.json_response({'job': job, 'latest': self._map_latest()})
 
  async def map_status(self, request):
@@ -2507,9 +2512,15 @@ class RonBurgundyCog(commands.Cog):
   if not await self._prefix_manager(ctx):
    return
   if extra:
-   await ctx.send('Usage: `!ron map`, `!ron map status`, `!ron map stop`')
+   await ctx.send('Usage: `!ron map`, `!ron map nodes`, `!ron map status`, `!ron map stop`')
    return
   await ctx.send(await self._map_start(ctx.guild.id, ctx.channel.id))
+
+ @ron_prefix_map.command(name='nodes')
+ async def ron_map_nodes(self, ctx: commands.Context):
+  if not await self._prefix_manager(ctx):
+   return
+  await ctx.send(await self._map_start(ctx.guild.id, ctx.channel.id, 'nodes'))
 
  @ron_prefix_map.command(name='status')
  async def ron_map_status(self, ctx: commands.Context):

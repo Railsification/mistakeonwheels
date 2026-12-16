@@ -41,7 +41,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.14.0'
+__version__ = '1.15.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -269,6 +269,18 @@ class Tablet:
         if not ticked(.158):
             return False
         self.press(w * .0855, h * (.158 if ticked(.119) else .119))
+        return True
+
+    def resource_map(self, rgb):
+        """Tick the Resources filter. True when it was pressed, False when it is already on or not on screen."""
+        h, w = rgb.shape[:2]
+
+        def green(y):
+            p = rgb[int(h * (y - .011)):int(h * (y + .011)), int(w * .068):int(w * .103)].astype(int)
+            return float(((p[..., 1] > 170) & (p[..., 0] < 145) & (p[..., 2] < 145)).mean()) > .06
+        if green(.158) or not green(.119):
+            return False
+        self.press(w * .0855, h * .158)
         return True
 
     def my_city(self, rgb):
@@ -910,6 +922,27 @@ class Scan:
             if tile:
                 return
             tile = (step(False) or (None, 0))[0]
+
+    def nodes(self):
+        """Look at Ron's own land at every zoom with the Resources filter on, to learn where nodes are drawn."""
+        self.start()
+        if not self.mini:
+            raise Lost('The state overview did not open' + self.story(), [('What Ron was looking at', self.rgb)])
+        self.mini = None
+        steps = [f'start:{self.tall}']
+        if self.t.resource_map(self.rgb):
+            self.sleep(2)
+        for out, count in ((True, 4), (False, 18)):
+            for _ in range(count):
+                if not self.t.zoom(out):
+                    break
+                self.sleep(random.uniform(1.0, 1.3))
+                tile = self.snap('out' if out else 'in')
+                at = mini_box(self.rgb)
+                steps.append(('o' if out else 'i') + (str(at[2]) if at else '-') + (f'@{tile[0]}:{tile[1]}' if tile else ''))
+        self.report('Zoom steps with resources on: ' + ' '.join(steps))
+        self.overview()                  # leaves the Threats filter on, the way Ron had it
+        return 'Checked which zoom shows the resource nodes.'
 
     def story(self):
         h, w = self.rgb.shape[:2]
@@ -1581,7 +1614,7 @@ def show(hot, ident, e):
             say('could not show the screen:', bad)
 
 
-def do_job(hot, ident, tablet=None, sleep=time.sleep):
+def do_job(hot, ident, tablet=None, sleep=time.sleep, kind=None):
     folder = Path(os.environ.get('STATE_DIRECTORY', str(STATE))) / 'frames'
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
@@ -1615,7 +1648,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
             scan.started = lambda rgb: seen.append(('Starting view', rgb))
             scan.shown = lambda rgb: hot.live(ident, rgb, next(looks))
             try:
-                frames = scan.run()
+                frames = scan.run() if kind != 'nodes' else scan.nodes()
                 break
             except Lost as e:
                 if go == 2 or not scan.scrolled or isinstance(e, TooClose):
@@ -1626,6 +1659,9 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
                 for old in folder.glob('*.jpg'):
                     old.unlink()
                 report('Lost his place, starting over')
+        if kind == 'nodes':
+            end = 'completed', frames
+            return
         took = int(time.time() - scan.began)
         if scan.mini:
             x0, y0 = min(f['x'] for f in frames), min(f['y'] for f in frames)
@@ -1666,7 +1702,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
             tablet.close()      # before HotBot hands the tablet back to Ron
         shutil.rmtree(folder, ignore_errors=True)
         bundle.unlink(missing_ok=True)
-    hot.status(ident, *end)
+        hot.status(ident, *end)
 
 
 def newer(text):
@@ -1719,7 +1755,7 @@ def main():
                 checked = time.time()
                 update()
             if job:
-                do_job(hot, job['id'])
+                do_job(hot, job['id'], kind=job.get('kind'))
                 checked = 0.0   # a fix may be waiting on GitHub
         except (OSError, ValueError) as e:
             if str(e) != fault:
