@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.11.7'
+__version__ = '1.11.8'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -12,6 +12,7 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 /ron chat_recent work in every configured guild, and one shared tablet job queue
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
+v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
 v1.11.7: `!ron map nodes` follows the new APX roads.
 v1.11.6: needs scanner 1.17.3, which does not mistake dark ground at night for a button.
 v1.11.5: needs scanner 1.17.2, which checks the Resources panel before it starts on the nodes.
@@ -96,14 +97,14 @@ MAP_RECOVER_TIME = timedelta(seconds=100)   # give Ron's own navigation this lon
 MAP_QUEUE_LIMIT = timedelta(minutes=15)   # nobody collected it
 MAP_SILENT_LIMIT = timedelta(minutes=12)  # scanner went quiet
 MAP_MAX_RECOVERIES = 3
-MAP_SCANNER_MIN = '1.17.4'                # a scan on anything older restarts on the newer scanner
+MAP_SCANNER_MIN = '1.17.5'                # a scan on anything older restarts on the newer scanner
 # State tiles: the new APX roads and hive site in state 2222 (December 2026).
 MAP_NODE_ROUTE = [
  [[598, 332], [647, 374], [696, 374], [738, 416], [794, 465], [808, 485]], [[700, 400], [700, 435], [760, 435], [760, 400]],
  [[318, 655], [318, 577], [262, 521], [234, 490], [178, 465], [143, 430], [143, 330], [143, 240], [143, 160]],
  [[171, 250], [237, 262], [290, 300], [320, 325]], [[143, 430], [143, 520]],
 ]
-MAP_RETRY_WINDOW = timedelta(hours=6)     # a newer scanner may retry a scan that failed this recently
+MAP_RETRY_WINDOW = timedelta(hours=24)     # a newer scanner may retry a scan that failed this recently
 MAP_IMAGE_MAX = 8 * 1024 * 1024
 MAP_ZIP_MAX = 250 * 1024 * 1024           # the Railway volume is 500 MB
 MAP_ZIP_KEEP = timedelta(days=3)
