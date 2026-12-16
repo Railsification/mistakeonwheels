@@ -55,7 +55,7 @@ class FakeTablet:
     read_rate = .9
 
     def where(self, rgb):
-        if self.popup_at and self.swipes >= self.popup_at:
+        if self.popup_at and self.swipes >= self.popup_at or self.far > 6:
             return None
         if self.rand.random() > self.read_rate:
             return None if self.read_rate < 0 else self.rand.choice([None, (self.rand.randrange(1200), self.rand.randrange(1200))])
@@ -77,9 +77,17 @@ class FakeTablet:
     def awake_in_game(self):
         return True
 
-    def zoom_out(self):
+    state = None
+    far = 0                              # how far out: past 6 the coordinates are gone, at 9 it stops
+
+    def zoom(self, out=True):
         self.zooms += 1
+        self.far = min(9, max(0, self.far + (1 if out else -1)))
         return True
+
+    def my_city(self, rgb):
+        self.homes = getattr(self, 'homes', 0) + 1
+        return False
 
     def inside(self, x, y):
         a, b = self.size
@@ -116,7 +124,7 @@ class FakeHot:
         self.states.append((state, detail))
         return {'stop': self.stop_after is not None and len(self.states) >= self.stop_after}
 
-    def live(self, ident, rgb):
+    def live(self, ident, rgb, n=0):
         self.views = getattr(self, 'views', 0) + 1
 
     def send_zip(self, ident, path):
@@ -522,6 +530,7 @@ class Numbers(unittest.TestCase):
         for _ in range(60):
             x, y = rand.choice((rand.randint(0, 9), rand.randint(10, 99), rand.randint(100, 1199))), rand.randint(0, 1199)
             self.assertEqual(d.coordinates(self.page(d.known, x, y)), (x, y), d.last)
+            self.assertEqual(d.state, 2414)
 
     def test_no_coordinates_reads_as_nothing(self):
         d = scan.Digits()

@@ -11,7 +11,8 @@ the edges are, and when something went wrong. If it is not on a scrolling map it
 HotBot lets Ron's monitor bring the tablet back, and the scan starts again. The same goes for
 a tablet or adb that stops answering.
 
-It only swipes and pinches. It never taps anything. The pictures stay on the Pi until the end, then go to
+It swipes and pinches. The one button it presses is the game's own My City arrow, to get back to Ron's
+state when the map is somewhere else. The pictures stay on the Pi until the end, then go to
 HotBot as one ZIP. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
 that is the only way this tablet accepts two fingers, and because it is many times faster.
 """
@@ -40,7 +41,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.10.1'
+__version__ = '1.11.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -94,7 +95,7 @@ class Tablet:
             self.env['ADB_VENDOR_KEYS'] = ':'.join(keys)
         self.keys = len(keys)
         self.drag_ok, self.fingers, self.size = True, None, (1200, 1920)
-        self.digits = Digits()
+        self.digits, self.state = Digits(), None
         # An adb server we start is always stopped again, so Ron starts his own his own way.
         self.ours = not server_running(self.env)
 
@@ -226,8 +227,33 @@ class Tablet:
         self.call('shell', f'input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(ms)}')
 
     def where(self, rgb):
-        """The X and Y the game itself prints at the bottom of the map, or None."""
-        return self.digits.coordinates(rgb)
+        """The X and Y the game itself prints at the bottom of the map, or None. Other states do not count."""
+        tile = self.digits.coordinates(rgb)
+        return tile if not self.state or self.digits.state in (None, self.state) else None
+
+    def my_city(self, rgb):
+        """Press the game's My City arrow if it is showing: a blue disc, always in the same place."""
+        h, w = rgb.shape[:2]
+        for x, y in ((.394, .729), (.363, .747), (.424, .747), (.394, .766)):
+            r, g, b = (int(v) for v in rgb[int(h * y), int(w * x)])
+            if not (b > 115 and b - r > 80 and 60 < g < 125):
+                return False
+        x, y = w * random.uniform(.46, .53), h * random.uniform(.744, .751)
+        if not (self.fingers and self.finger([(x, y, x + 1, y + 1)], .08, .02)):
+            self.call('shell', f'input tap {int(x)} {int(y)}')
+        return True
+
+    def zoom(self, out=True):
+        """A small zoom step about the centre. Returns False if this tablet will not allow it."""
+        if self.fingers:
+            w, h = self.size
+            x, y = w * random.uniform(.42, .46), h * random.uniform(.46, .48)
+            far = h * random.uniform(.15, .16)
+            near = far * random.uniform(.64, .68)
+            a, b = (far, near) if out else (near, far)
+            if self.finger([(x, y - a, x + 4, y - b), (x + 4, y + a, x, y + b)], .35):
+                return True
+        return out and self.zoom_out()
 
     def zoom_out(self):
         """Two-finger pinch about the centre. Returns False if this tablet will not allow it."""
@@ -493,7 +519,7 @@ class Digits:
         five[9:14] = np.maximum(five[9:14], six[9:14] * (np.arange(24) >= x))
         five[13:] = three[13:]
         self.known.update({'5': five, '8': np.maximum(three, three[:, ::-1])})
-        self.learned, self.offsets, self.last = set(), [], ''
+        self.learned, self.offsets, self.last, self.state = set(), [], '', None
 
     @staticmethod
     def shapes(rgb, box, level):
@@ -528,12 +554,12 @@ class Digits:
                     best = (k, score)
         return best
 
-    def number(self, marks):
+    def number(self, marks, top=MAP_SIZE):
         read = [self.digit(m[3]) for m in marks]
         if not 1 <= len(read) <= 4 or min(s for _, s in read) < .7:
             return None
         n = int(''.join(k for k, _ in read))
-        return n if n <= MAP_SIZE else None
+        return n if n <= top else None
 
     def coordinates(self, rgb):
         self.watch_clock(rgb)
@@ -550,6 +576,11 @@ class Digits:
                 x, y = self.number(marks[one + 1:two - 1]), self.number(marks[two + 1:end])
                 self.last = f'{x}:{y}'
                 if x is not None and y is not None:
+                    at = one - 1                       # the X; the state number is just before it
+                    while at > 0 and one - 1 - at < 4 and abs(marks[at - 1][2] - tall) < .2 * tall \
+                            and self.digit(marks[at - 1][3])[1] > .75:
+                        at -= 1
+                    self.state = self.number(marks[at:one - 1], 9999) if at < one - 1 else None
                     return x, y
             self.last = f'{len(marks)} marks, {len(dots)} colons'
         return None
@@ -604,6 +635,9 @@ class Scan:
     def started(self, rgb):
         pass
 
+    def shown(self, rgb):
+        pass
+
     def look(self):
         rgb = self.t.screen()
         return rgb, small(rgb)
@@ -614,20 +648,8 @@ class Scan:
         self.report('Zooming the map out')
         self.rgb, self.view = self.look()
         self.fast = self.t.touch()
-        still = 0
-        for _ in range(14):
-            if not self.t.zoom_out():
-                self.zoomed = False
-                break
-            self.zooms += 1
-            self.sleep(random.uniform(.6, .8))
-            rgb, view = self.look()
-            same = overlap(self.view, view, 0, 0)
-            self.rgb, self.view = rgb, view
-            self.pinches.append(f'{same:.2f}')
-            still = still + 1 if same > .97 else 0
-            if still == 3:       # one pinch can miss, three in a row means it is all the way out
-                break
+        self.home()
+        self.furthest()
         self.sleep(1)
         self.rgb, self.view = self.look()
         if not any(self.move(dx, dy) for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0))):
@@ -636,6 +658,66 @@ class Scan:
         self.scrolled = True
         self.report(f'On the map, zoom steps {" ".join(self.pinches) or "refused"}')
         self.started(self.rgb)
+
+    def snap(self, what):
+        """Look again and keep the picture for whoever is watching."""
+        self.rgb, self.view = self.look()
+        self.shown(self.rgb)
+        tile = self.t.where(self.rgb)
+        self.pinches.append(f'{what}:' + (f'{tile[0]},{tile[1]}' if tile else 'x'))
+        return tile
+
+    def home(self):
+        """Back to Ron's own city, so the scan is always of his state and not the one next door."""
+        for _ in range(2):
+            if not self.t.my_city(self.rgb):
+                break
+            self.sleep(3)
+            if self.snap('city'):
+                break
+
+    def furthest(self):
+        """The furthest zoom that still prints the coordinates. One step further the game hides every territory."""
+        def step(out):
+            before = self.view
+            if not self.t.zoom(out):
+                return None
+            self.zooms += 1
+            self.sleep(random.uniform(.7, .9))
+            tile = self.snap('out' if out else 'in')
+            return tile, overlap(before, self.view, 0, 0) > .97
+        tile = self.snap('start')
+        for _ in range(12):              # far out already: come in until the coordinates show
+            if tile:
+                break
+            got = step(False)
+            if got is None:              # only the plain pinch works here, so go out as far as it will
+                self.zoomed = any([step(True) for _ in range(4)])
+                return
+            tile = got[0]
+        if not tile:
+            return
+        digits = getattr(self.t, 'digits', None)
+        if digits and digits.state:
+            self.t.state = digits.state
+        still = 0
+        for _ in range(16):
+            got = step(True)
+            if got is None:
+                self.zoomed = False
+                return
+            tile, same = got
+            if not tile:
+                tile = self.snap('again')        # one look can miss
+            if not tile:
+                break
+            still = still + 1 if same else 0
+            if still == 3:
+                return
+        for _ in range(8):
+            if tile:
+                return
+            tile = (step(False) or (None, 0))[0]
 
     def story(self):
         h, w = self.rgb.shape[:2]
@@ -880,7 +962,7 @@ class Scan:
                 break
         self.need = need
         self.doing = 'Going to the top corner'
-        self.report(f'About {need} screenshots to take. Going to the top corner')
+        self.report(f'About {need} screenshots to take in state {getattr(self.t, "state", None) or "?"}. Going to the top corner')
         top = lambda: self.corners()[:, 1].min()
         self.go(lambda: self.corners()[self.corners()[:, 1].argmin()][0], lambda: top() + ch * .3)
         self.doing, side = 'Photographing the map', -1
@@ -1061,10 +1143,10 @@ class HotBot:
                     return {}
                 time.sleep(wait)
 
-    def live(self, ident, rgb):
+    def live(self, ident, rgb, n=0):
         """What the tablet shows right now. HotBot keeps only the newest; missing one does not matter."""
         try:
-            self.call('/ron/map/image?' + urllib.parse.urlencode({'id': ident, 'name': 'live.jpg'}),
+            self.call('/ron/map/image?' + urllib.parse.urlencode({'id': ident, 'name': f'live-{n % 100:02d}.jpg' if n else 'live.jpg'}),
                       jpeg(Image.fromarray(rgb)), 'image/jpeg', timeout=20)
         except (OSError, ValueError) as e:
             say('live view not delivered:', e)
@@ -1133,7 +1215,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
     bundle, seen, frames = folder.parent / 'ron-map.zip', [], []
-    scan, shown = None, 0.0
+    scan, shown, looks = None, 0.0, itertools.count(1)
     bundle.unlink(missing_ok=True)
 
     def report(text):
@@ -1160,6 +1242,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep):
         for go in range(3):
             scan = Scan(tablet, folder, report, sleep)
             scan.started = lambda rgb: seen.append(('Starting view', rgb))
+            scan.shown = lambda rgb: hot.live(ident, rgb, next(looks))
             try:
                 frames = scan.run()
                 break
