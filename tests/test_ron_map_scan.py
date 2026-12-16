@@ -482,5 +482,61 @@ class ScanTests(unittest.TestCase):
             srv.shutdown()
 
 
+
+class Numbers(unittest.TestCase):
+    """The number reader, on a drawn 1200x1920 screen made from the stored digit shapes."""
+
+    def write(self, page, text, x, y, high, shapes, gap=5):
+        for ch in text:
+            if ch == ' ':
+                x += high // 2
+                continue
+            if ch == ':':
+                a = np.zeros((high, 3), np.uint8)
+                a[int(high * .42):int(high * .96)] = 255
+            elif ch == '-':
+                a = np.zeros((high, 8), np.uint8)
+                a[high // 2:high // 2 + 3] = 255
+            elif ch in shapes:
+                a = np.asarray(Image.fromarray((shapes[ch] * 255).astype(np.uint8)).resize((high, high), Image.BICUBIC))
+                on = np.flatnonzero((a > 120).any(0))
+                a = a[:, on[0]:on[-1] + 1]
+            else:                                     # a letter: any solid mark will do
+                a = np.full((high, high * 2 // 3), 255, np.uint8)
+            page[y:y + high, x:x + a.shape[1]] = np.maximum(page[y:y + high, x:x + a.shape[1]], a[..., None])
+            x += a.shape[1] + gap
+
+    def page(self, shapes, x, y, clock=''):
+        page = np.full((1920, 1200, 3), 60, np.uint8)
+        self.write(page, f'#2414 X:{x}', 420, 1591, 23, shapes, 3)
+        self.write(page, f'Y:{y}', 655, 1591, 23, shapes, 3)
+        self.write(page, clock, 264, 26, 23, shapes, 2)
+        return page
+
+    def test_reads_every_kind_of_coordinate(self):
+        d = scan.Digits()
+        rand = random.Random(4)
+        for _ in range(60):
+            x, y = rand.choice((rand.randint(0, 9), rand.randint(10, 99), rand.randint(100, 1199))), rand.randint(0, 1199)
+            self.assertEqual(d.coordinates(self.page(d.known, x, y)), (x, y), d.last)
+
+    def test_no_coordinates_reads_as_nothing(self):
+        d = scan.Digits()
+        self.assertIsNone(d.coordinates(np.zeros((1920, 1200, 3), np.uint8)))
+        self.assertIsNone(d.coordinates(np.random.default_rng(1).integers(0, 255, (1920, 1200, 3)).astype(np.uint8)))
+
+    def test_learns_five_and_eight_from_the_clock(self):
+        d = scan.Digits()
+        real = dict(d.known)
+        real['5'], real['8'] = real['2'][:, ::-1].copy(), np.maximum(real['3'], real['6'])   # not what Ron guessed
+        utc = scan.datetime(2026, 12, 16, 1, 2, 30, tzinfo=scan.timezone.utc)
+        for sec in range(0, 1800, 7):
+            now = utc + scan.timedelta(seconds=sec)
+            text = (now + scan.timedelta(seconds=9)).strftime('UTC%m-%d%H:%M:%S')           # the game is 9 s ahead
+            d.watch_clock(self.page(real, 1, 1, text), now)
+        self.assertEqual(d.learned, {'5', '8'})
+        self.assertEqual(d.coordinates(self.page(real, 585, 858)), (585, 858))
+
+
 if __name__ == '__main__':
     unittest.main()

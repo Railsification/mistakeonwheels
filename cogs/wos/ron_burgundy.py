@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.10.1'
+__version__ = '1.10.2'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -12,6 +12,7 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 /ron chat_recent work in every configured guild, and one shared tablet job queue
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
+v1.10.2: map scans hand over to scanner 1.10.0, which reads the map coordinates without tesseract.
 v1.10.1: a scan running on a scanner older than MAP_SCANNER_MIN is handed over to the newer one.
 v1.10.0: a map scan ends with ONE message and one ZIP (attached when small enough, otherwise a private
 download link that works for 3 days). No pictures are posted along the way.
@@ -81,7 +82,7 @@ MAP_RECOVER_TIME = timedelta(seconds=100)   # give Ron's own navigation this lon
 MAP_QUEUE_LIMIT = timedelta(minutes=15)   # nobody collected it
 MAP_SILENT_LIMIT = timedelta(minutes=12)  # scanner went quiet
 MAP_MAX_RECOVERIES = 3
-MAP_SCANNER_MIN = '1.9.0'                 # a scan on anything older restarts on the newer scanner
+MAP_SCANNER_MIN = '1.10.0'                # a scan on anything older restarts on the newer scanner
 MAP_RETRY_WINDOW = timedelta(hours=6)     # a newer scanner may retry a scan that failed this recently
 MAP_IMAGE_MAX = 8 * 1024 * 1024
 MAP_ZIP_MAX = 250 * 1024 * 1024           # the Railway volume is 500 MB

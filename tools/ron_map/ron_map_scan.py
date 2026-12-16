@@ -15,6 +15,7 @@ It only swipes and pinches. It never taps anything. The pictures stay on the Pi 
 HotBot as one ZIP. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
 that is the only way this tablet accepts two fingers, and because it is many times faster.
 """
+import base64
 import hashlib
 import io
 import itertools
@@ -32,12 +33,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-__version__ = '1.9.0'
+__version__ = '1.10.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -91,6 +94,7 @@ class Tablet:
             self.env['ADB_VENDOR_KEYS'] = ':'.join(keys)
         self.keys = len(keys)
         self.drag_ok, self.fingers, self.size = True, None, (1200, 1920)
+        self.digits = Digits()
         # An adb server we start is always stopped again, so Ron starts his own his own way.
         self.ours = not server_running(self.env)
 
@@ -223,24 +227,7 @@ class Tablet:
 
     def where(self, rgb):
         """The X and Y the game itself prints at the bottom of the map, or None."""
-        h, w = rgb.shape[:2]
-        part = Image.fromarray(np.ascontiguousarray(
-            rgb[int(h * .815):int(h * .855), int(w * .29):int(w * .655)])).convert('L')
-        part = part.resize((part.width * 3, part.height * 3), Image.BICUBIC)
-        grey = np.asarray(part)
-        for level in (170, 190, 220):
-            out = io.BytesIO()
-            Image.fromarray(np.where(grey > level, 0, 255).astype(np.uint8)).save(out, 'PNG')
-            try:
-                text = subprocess.run(['tesseract', '-', '-', '--psm', '7', '-c',
-                                       'tessedit_char_whitelist=#XY:0123456789 '], input=out.getvalue(),
-                                      capture_output=True, timeout=10).stdout.decode('utf-8', 'replace')
-            except (OSError, subprocess.TimeoutExpired):
-                return None
-            m = re.search(r'#\d+\s*X?\s*:?\s*(\d{1,4})\s*Y\s*:?\s*(\d{1,4})\s*$', text.strip())
-            if m and max(int(m[1]), int(m[2])) <= MAP_SIZE:
-                return int(m[1]), int(m[2])
-        return None
+        return self.digits.coordinates(rgb)
 
     def zoom_out(self):
         """Two-finger pinch about the centre. Returns False if this tablet will not allow it."""
@@ -470,6 +457,132 @@ def shift(a, b, want=None, thorough=True):
     return best
 
 
+# ---- reading the game's numbers ------------------------------------------------------------
+
+DIGITS = (
+    'eNqFlklok1EQx+dLjKmx2qAHRW3NQamo2IIgwf0ogrQKnlwPXoqiRW9qietBUVvw7oKe6pLqQQShaQ+Ch0oUXECrnwrinq/umjYZ'
+    '38y8raD4DukvL2+Z5T/zCgDB9vDjRZCxGdW4zjiWEKvNxCsUhIj9xHmsrFwU4Q/iCO8DLMdhhQmspnlTBmAc/lYzQYRbAWrxG60s'
+    'YA/ARPxCnMM+gDrhLaN4iHhI+AXxfeF7xK9krzpnAn4VS7oAxuMvhbEI2wFqjA3K6DGI18g2moEiVo+2If6kXS3sFx0JkPR8hE3O'
+    'd4C23sFDGmHyvui1xmAXsrc04ioiI5pjHsNct4aML1ue7s0nR7Hdq6yv/JX9NTX/POf/59f8k727Iv9exwnPl+CUCVXj5ejTjQzj'
+    'ao7nW/ld4txFfEaYlbDhTgayyAqRscu7YQZWLae8+emepcs44zJycqZOwTnDU7GSccc/MDgFq62Gz6LJKUzDars5pCjWaz08chnF'
+    '4W2zSCexvPjyhvITCVc8JjuD/c8GBkqDAxKh7K3nT3frc3jRQeZOXl5Oi5JLJfWFrZhzJA1rtD45kCG+tP52UllY7vN879KrZ6tY'
+    'ayfn0QU6DjuJ9fx8kxdav+oqSjXxt6KXlwVe/BsQLS/3+CwrItbxZM+kHZJfqgoaPcQSE85F0Inu2vjeu9H73fYU2HjladrqTceB'
+    'U4c2p5HjFDrmaj4gxkfOx1p0rPR10nABXyY0x9VftYW5ntpZQc7hriLM3UytIW4ir8fIvQXqMMqKz9IlL8SUbyNrVVsyo9JaZxmH'
+    '3Dz2xY93d3dfoqZz2soZv9s8Rhw3LcthE5NsOHJYY4fzV46VWtCilELGx62NYVn6NqUwyz6iNFbt+jlX047V1i+QWGeDfAXxtoum'
+    'LDSOlYUrzbCYE1YrMirSopTIl/t5UrY1ESfEBp6HkI8osojV+/JwfYc4ltAXNDu/JD7J0NNw/ASWRUBLKZgRnjci0fVouKqftZKZ'
+    'DxZmyGSr80C/ZTy8Wgsiq0Nlk+snqVEl8tVrRf1eyR6wWyP9vEj/NylVJv20W/PytulKtscota00XO81wBbPgpxnfM5rFPM/2FuT'
+    'eSzrqI0NrXyC0KaR8o7mhwbN3zlRKqxzpafl9SdyaOnXmZwjeVXreLOUep4zrj7fHesV0Uy0pcBOWdbvhVZgVlWGSzC541h1grQL'
+    'Lht98mYzLEF2n3pGQb/p2hfOl/wLI8GVN+h32kQc73BG/wBfvEFw')     # 0 1 2 3 4 6 7 9 as the game draws them, 24x24 each
+
+
+class Digits:
+    """Reads the map coordinates with nothing but numpy.
+
+    5 and 8 start out built from the other digits. The game's UTC clock is in the same lettering
+    and Ron knows the time, so he swaps in the real ones the first time the clock shows them.
+    """
+
+    def __init__(self):
+        raw = np.frombuffer(zlib.decompress(base64.b64decode(''.join(DIGITS))), np.uint8)
+        cells = (np.stack([raw >> 4, raw & 15], 1).ravel() / 15).astype(np.float32).reshape(8, 24, 24)
+        self.known = dict(zip('01234679', cells))
+        three, six, seven = (self.known[k] for k in '367')
+        five, x = np.zeros((24, 24), np.float32), int(np.flatnonzero(three.max(0) > .5)[0]) + 1
+        five[:5] = seven[:5]
+        five[2:12, x:x + max(3, int((seven[2] > .5).sum() * .28))] = 1
+        five[9:14] = np.maximum(five[9:14], six[9:14] * (np.arange(24) >= x))
+        five[13:] = three[13:]
+        self.known.update({'5': five, '8': np.maximum(three, three[:, ::-1])})
+        self.learned, self.offsets, self.last = set(), [], ''
+
+    @staticmethod
+    def shapes(rgb, box, level):
+        """Every separate mark in a strip of text, left to right: (left, right, height share, 24x24 shape)."""
+        h, w = rgb.shape[:2]
+        part = rgb[int(h * box[1]):int(h * box[3]), int(w * box[0]):int(w * box[2])]
+        img = Image.fromarray(np.ascontiguousarray(part)).convert('L')
+        m = np.asarray(img.resize((img.width * 3, img.height * 3), Image.BICUBIC)) > level
+        on = np.flatnonzero(np.diff(np.r_[0, m.any(0).astype(np.int8), 0]))
+        out = []
+        for a, b in zip(on[::2], on[1::2]):
+            rows = np.flatnonzero(m[:, a:b].any(1))
+            sub = m[rows[0]:rows[-1] + 1, a:b]
+            if sub.size < 30:
+                continue
+            width = min(24, max(3, round(sub.shape[1] * 24 / sub.shape[0])))
+            cell = np.zeros((24, 24), np.float32)
+            left = (24 - width) // 2
+            cell[:, left:left + width] = np.asarray(
+                Image.fromarray((sub * 255).astype(np.uint8)).resize((width, 24), Image.BOX)) / 255
+            out.append((int(a), int(b), sub.shape[0], cell))
+        return out
+
+    def digit(self, cell):
+        b, best = cell - cell.mean(), ('', -1.0)
+        for k, t in self.known.items():
+            c = t - t.mean()
+            for dx in (-1, 0, 1):
+                s = np.roll(c, dx, 1)
+                score = float((b * s).sum() / np.sqrt((b * b).sum() * (s * s).sum() + 1e-9))
+                if score > best[1]:
+                    best = (k, score)
+        return best
+
+    def number(self, marks):
+        read = [self.digit(m[3]) for m in marks]
+        if not 1 <= len(read) <= 4 or min(s for _, s in read) < .7:
+            return None
+        n = int(''.join(k for k, _ in read))
+        return n if n <= MAP_SIZE else None
+
+    def coordinates(self, rgb):
+        self.watch_clock(rgb)
+        for level in (190, 170, 210, 225):
+            marks = self.shapes(rgb, (.29, .8235, .655, .846), level)
+            if len(marks) < 6:
+                continue
+            tall = float(np.median([m[2] for m in marks if m[2] > 25] or [0]))
+            dots = [i for i, m in enumerate(marks) if .35 * tall < m[2] < .75 * tall and m[1] - m[0] < .3 * tall]
+            for one, two in zip(dots, dots[1:]):
+                end = two + 1
+                while end < len(marks) and abs(marks[end][2] - tall) < .2 * tall and marks[end][0] - marks[end - 1][1] < .6 * tall:
+                    end += 1
+                x, y = self.number(marks[one + 1:two - 1]), self.number(marks[two + 1:end])
+                self.last = f'{x}:{y}'
+                if x is not None and y is not None:
+                    return x, y
+            self.last = f'{len(marks)} marks, {len(dots)} colons'
+        return None
+
+    def watch_clock(self, rgb, now=None):
+        """Learn the real 5 and 8 from the clock at the top of the screen."""
+        if len(self.learned) == 2:
+            return
+        now = now or datetime.now(timezone.utc)
+        marks = [m for m in self.shapes(rgb, (.2167, .0104, .4625, .0271), 190) if m[2] > 45]
+        if len(marks) != 13:              # U T C, then MMDDHHMMSS
+            return
+        cells = [m[3] for m in marks[3:]]
+        text = ''.join(self.digit(c)[0] for c in cells)
+
+        def shown(t):
+            return t.strftime('%m%d%H%M%S')
+        if not set(text) & {'5', '8'}:
+            near = [o for o in range(-90, 91) if shown(now + timedelta(seconds=o)) == text]
+            if near:
+                self.offsets.append(near[0])
+        if len(self.offsets) < 2:
+            return
+        off = float(np.median(self.offsets))
+        real = shown(now + timedelta(seconds=off))
+        if any(a != b for a, b in zip(text, real) if b not in '58'):
+            return                        # between two seconds; wait for a clean one
+        for cell, k in zip(cells, real):
+            if k in '58' and k not in self.learned:
+                self.known[k] = cell
+                self.learned.add(k)
+
+
 # ---- the scan -----------------------------------------------------------------------------
 
 class Scan:
@@ -482,7 +595,7 @@ class Scan:
         self.t, self.folder, self.report, self.sleep = tablet, Path(folder), report, sleep
         self.frames, self.pos, self.began, self.zoomed = [], [0.0, 0.0], time.time(), True
         self.scrolled, self.told, self.doing, self.moves = False, time.time(), '', 0
-        self.pinches, self.need, self.walked = [], 0, 0
+        self.pinches, self.need, self.walked, self.reads = [], 0, 0, [0, 0]
         self.fast = False
         self.gain = [1.0, 1.0]       # how far the map moves for each pixel of finger, sideways and up/down
         self.seen, self.grid, self.checked, self.shrink = [], None, 0, 1
@@ -521,6 +634,7 @@ class Scan:
             raise Lost('The screen did not scroll, so the tablet was not on the map' + self.story(),
                        [('What Ron was looking at', self.rgb)])
         self.scrolled = True
+        self.report(f'On the map, zoom steps {" ".join(self.pinches) or "refused"}')
         self.started(self.rgb)
 
     def story(self):
@@ -541,6 +655,7 @@ class Scan:
         """Read the game's own coordinates and keep the sums honest with them."""
         self.checked = self.moves
         tile = self.t.where(self.rgb)
+        self.reads[bool(tile)] += 1
         if not tile:
             return False
         if self.grid is not None:
@@ -799,7 +914,8 @@ class Scan:
             say('grid:', np.round(self.grid[0], 5).tolist(), 'gain:', self.gain)
             self.report(f'At X {tile[0]} Y {tile[1]}' if tile else 'Coordinates found')
             return self.sweep()
-        say('coordinates could not be read, feeling for the edges instead')
+        last = getattr(getattr(self.t, 'digits', None), 'last', '')
+        self.report(f'Coordinates not readable ({self.reads[1]} of {sum(self.reads)} read, last {last or "nothing"}), feeling for the edges')
         self.doing = 'Finding the top of the map'
         self.report(self.doing)
         for _ in range(4):           # the map may be a diamond, so climb along its edge
