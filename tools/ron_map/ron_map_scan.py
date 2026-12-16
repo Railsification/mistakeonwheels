@@ -41,7 +41,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.17.1'
+__version__ = '1.17.2'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -281,6 +281,16 @@ class Tablet:
         if green(.158) or not green(.119):
             return False
         self.press(w * .0855, h * .158)
+        return True
+
+    def colour_key(self, rgb):
+        """The Resources panel lists land levels in greens, so the map is still too far out for the nodes."""
+        h, w = rgb.shape[:2]
+        for x, y in ((.275, .209), (.105, .262)):
+            p = rgb[int(h * (y - .004)):int(h * (y + .004)), int(w * (x - .006)):int(w * (x + .006))].reshape(-1, 3)
+            r, g, b = np.median(p, 0).astype(int)
+            if g - b < 50 or g < 110:
+                return False
         return True
 
     def abroad(self, rgb):
@@ -682,7 +692,7 @@ MINI_AREA = (740, 1200, 0, 290)         # where the box can be: left, right, top
 MINI_TALL = (86, 103)                   # box height at the zoom that fills every territory with its colour
 
 NODE_SCALE = 113.8                       # screen pixels for each mini-map pixel when that box is 62 high
-NODE_TALL = (59, 70)                     # box height at the zoom that shows alliance resource nodes
+NODE_TALL = (57, 76)                     # box height at the zoom that shows alliance resource nodes
 
 
 def mini_box(rgb, tall=None, score_too=False, near=None):
@@ -946,17 +956,18 @@ class Scan:
         self.mini = None
         if self.t.resource_map(self.rgb):
             self.sleep(2)
-        tried, at = [], None
+        tried, at, far = [], None, True
         for _ in range(14):
             self.rgb, self.view = self.look()
             at = mini_box(self.rgb)
             tried.append(str(at[2]) if at else 'x')
-            if at and NODE_TALL[0] <= at[2] <= NODE_TALL[1]:
+            far = getattr(self.t, 'colour_key', lambda rgb: at and at[2] > 70)(self.rgb)
+            if at and NODE_TALL[0] <= at[2] <= NODE_TALL[1] and not far:
                 break
             if not self.t.zoom(bool(at) and at[2] < NODE_TALL[0]):
                 break
             self.sleep(random.uniform(1.0, 1.3))
-        if not at or not NODE_TALL[0] <= at[2] <= NODE_TALL[1]:
+        if not at or far or not NODE_TALL[0] <= at[2] <= NODE_TALL[1]:
             raise Lost('The resource node zoom was not found, box ' + ' '.join(tried), [('What Ron was looking at', self.rgb)])
         self.mini, self.tall, self.seen, self.grid, self.panel = (at[0], at[1]), at[2], [], None, True
         self.rgb, self.view = self.look()

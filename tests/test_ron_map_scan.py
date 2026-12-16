@@ -631,6 +631,15 @@ class MiniMap(unittest.TestCase):
             self.assertLess(max(abs(at[0] - want[0]), abs(at[1] - want[1])), 2)
         self.assertIsNone(find_box(self.screen(960, 150, 62), 62, near=(880, 100)))
 
+    def test_colour_key_means_too_far_out(self):
+        t = scan.Tablet.__new__(scan.Tablet)
+        page = np.full((1920, 1200, 3), (40, 60, 100), np.uint8)
+        self.assertFalse(t.colour_key(page))
+        page[380:425, 305:355] = (160, 205, 90)
+        self.assertFalse(t.colour_key(page))
+        page[480:525, 100:152] = (125, 175, 55)
+        self.assertTrue(t.colour_key(page))
+
     def test_no_box_is_none(self):
         self.assertIsNone(find_box(np.random.default_rng(2).integers(0, 255, (1920, 1200, 3)).astype(np.uint8)))
         self.assertIsNone(find_box(np.full((1920, 1200, 3), 255, np.uint8)))
