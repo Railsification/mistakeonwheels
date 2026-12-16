@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.11.6'
+__version__ = '1.11.7'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -12,6 +12,7 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 /ron chat_recent work in every configured guild, and one shared tablet job queue
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
+v1.11.7: `!ron map nodes` follows the new APX roads.
 v1.11.6: needs scanner 1.17.3, which does not mistake dark ground at night for a button.
 v1.11.5: needs scanner 1.17.2, which checks the Resources panel before it starts on the nodes.
 v1.11.4: needs scanner 1.17.1, which is not fooled by white map labels.
@@ -95,14 +96,12 @@ MAP_RECOVER_TIME = timedelta(seconds=100)   # give Ron's own navigation this lon
 MAP_QUEUE_LIMIT = timedelta(minutes=15)   # nobody collected it
 MAP_SILENT_LIMIT = timedelta(minutes=12)  # scanner went quiet
 MAP_MAX_RECOVERIES = 3
-MAP_SCANNER_MIN = '1.17.3'                # a scan on anything older restarts on the newer scanner
-# State tiles: APX roads, hive and planned roads in state 2222 (December 2026).
+MAP_SCANNER_MIN = '1.17.4'                # a scan on anything older restarts on the newer scanner
+# State tiles: the new APX roads and hive site in state 2222 (December 2026).
 MAP_NODE_ROUTE = [
- [[500, 490], [530, 492]], [[500, 490], [463, 484], [415, 485], [370, 504], [315, 524], [312, 569], [335, 594], [340, 650], [360, 700]],
- [[500, 480], [460, 450], [402, 386], [350, 341], [300, 319], [240, 254], [175, 199], [145, 146]], [[175, 199], [145, 235]],
- [[374, 350], [414, 308], [438, 270]], [[449, 420], [519, 350], [588, 330]],
- [[901, 467], [865, 409], [845, 394], [857, 346], [780, 250], [820, 206], [867, 195], [867, 145]], [[787, 205], [779, 147]],
- [[901, 467], [950, 474], [1005, 519], [1012, 574], [1060, 664], [1085, 700], [1067, 740]],
+ [[598, 332], [647, 374], [696, 374], [738, 416], [794, 465], [808, 485]], [[700, 400], [700, 435], [760, 435], [760, 400]],
+ [[318, 655], [318, 577], [262, 521], [234, 490], [178, 465], [143, 430], [143, 330], [143, 240], [143, 160]],
+ [[171, 250], [237, 262], [290, 300], [320, 325]], [[143, 430], [143, 520]],
 ]
 MAP_RETRY_WINDOW = timedelta(hours=6)     # a newer scanner may retry a scan that failed this recently
 MAP_IMAGE_MAX = 8 * 1024 * 1024
