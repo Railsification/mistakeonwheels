@@ -617,6 +617,8 @@ class MiniMap(unittest.TestCase):
         self.assertFalse(t.abroad(page))
         self.assertFalse(t.my_city(page))
         page[1395:1480, 430:515] = (20, 92, 150)
+        self.assertFalse(t.abroad(page))                       # blue ground without the white house
+        page[1420:1450, 455:490] = 250
         self.assertTrue(t.abroad(page))
         self.assertTrue(t.my_city(page))
         self.assertEqual(len(pressed), 1)

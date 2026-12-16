@@ -41,7 +41,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.17.2'
+__version__ = '1.17.3'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -298,9 +298,11 @@ class Tablet:
         h, w = rgb.shape[:2]
         for x, y in ((.394, .729), (.363, .747), (.424, .747), (.394, .766)):
             r, g, b = (int(v) for v in rgb[int(h * y), int(w * x)])
-            if not (b > 115 and b - r > 80 and 60 < g < 125):
+            if not (b > 115 and b - r > 80 and 60 < g < 125 and r < 60):
                 return False
-        return True
+        # Land at night can be that blue, but it has no white house drawn on it.
+        house = rgb[int(h * .737):int(h * .758), int(w * .377):int(w * .411)].min(2) > 190
+        return .25 < float(house.mean()) < .75
 
     def my_city(self, rgb):
         """Press the game's My City arrow if it is showing: a blue disc, always in the same place."""
@@ -1725,7 +1727,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep, route=None):
                 seen += e.shots
                 for old in folder.glob('*.jpg'):
                     old.unlink()
-                report('Lost his place, starting over')
+                report(f'Starting over: {e}')
         took = int(time.time() - scan.began)
         if scan.mini:
             x0, y0 = min(f['x'] for f in frames), min(f['y'] for f in frames)
