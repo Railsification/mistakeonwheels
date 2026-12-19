@@ -26,7 +26,11 @@ most needs it) and counts a lost scan as time away from the map, so Back and reo
 map coordinates still show underneath, so the watchdog reopens the game (still at most once every two hours).
 Every look is also logged to HotBot (not posted) so a failed rescue can be seen from Railway.
 1.19.3: each Back press and each "stuck" report also sends HotBot a picture of what the tablet shows, which
-HotBot posts in Ron's channel, so the screen Ron cannot get past can be seen. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
+HotBot posts in Ron's channel, so the screen Ron cannot get past can be seen.
+1.20.0: Back on the city screen opens "Quit game?", which is how 1.19.x left the game stuck. Now, off the map
+for two looks in a row: if the screen is dimmed (a popup or the Quit game? box is open) it presses Back to
+close it; otherwise (the city, or any undimmed screen) it taps the World button, at a random spot inside it.
+It never presses Back on an undimmed screen. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
 that is the only way this tablet accepts two fingers, and because it is many times faster.
 """
 import base64
@@ -54,7 +58,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.19.3'
+__version__ = '1.20.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -2016,6 +2020,15 @@ def check():
 
 # ---- rescue watchdog: get Ron's tablet home from anything ------------------------------
 
+WORLD_BUTTON = ((.835, .89), (.945, .965))   # share of screen width / height: the World button, bottom right
+
+
+def dimmed(rgb):
+    """A popup or the Quit game? box darkens the whole game behind it (about 60 against about 160)."""
+    top = rgb[: rgb.shape[0] * 35 // 100]
+    return float(top.mean()) < 100
+
+
 class Rescue:
     """Looks at the tablet now and then between scans and gets the game back to the World Map.
 
@@ -2023,7 +2036,7 @@ class Rescue:
     wake / open the game at once, Back after a while, Back again, then close and reopen the game.
     Reopening happens at most once every two hours. Every firm step is reported to HotBot.
     """
-    BACK_AT, BACK_AGAIN_AT, RESTART_AT = 3, 5, 7
+    ACT_AT, RESTART_AT = 2, 7
     RESTART_GAP = 2 * 60 * 60
 
     def __init__(self, hot, make_tablet=None, clock=time.time):
@@ -2100,18 +2113,25 @@ class Rescue:
                 return 'opened'
             rgb = tablet.screen()
             if tablet.digits.coordinates(rgb) is not None or tablet.abroad(rgb):
-                if self.away >= self.BACK_AT:
+                if self.away >= self.ACT_AT:
                     self.tell('home', 'The tablet is back on the World Map.')
                 self.away, self.told = 0, ''
                 return 'home'
             self.away += 1
-            if self.away in (self.BACK_AT, self.BACK_AGAIN_AT) or (self.away >= self.RESTART_AT and self.told != 'stuck'):
+            if self.away == self.ACT_AT or (self.away >= self.RESTART_AT and self.told != 'stuck'):
                 self.picture(rgb)
-            if self.away in (self.BACK_AT, self.BACK_AGAIN_AT):
+            if self.ACT_AT <= self.away < self.RESTART_AT:
                 time.sleep(random.uniform(.4, 1.6))
-                tablet.ask('input keyevent 4')
-                self.tell('back', 'The tablet has not shown the World Map for a while, so Ron pressed Back.')
-                return 'back'
+                if dimmed(rgb):
+                    tablet.ask('input keyevent 4')
+                    self.tell('back', 'A box was open over the game, so Ron pressed Back to close it.')
+                    return 'back'
+                h, w = rgb.shape[:2]
+                x = int(w * random.uniform(*WORLD_BUTTON[0]))
+                y = int(h * random.uniform(*WORLD_BUTTON[1]))
+                tablet.ask(f'input tap {x} {y}')
+                self.tell('world', 'The tablet was not on the World Map, so Ron tapped the World button.')
+                return 'world'
             if self.away >= self.RESTART_AT and self.clock() - self.restarted > self.RESTART_GAP:
                 self.restarted = self.clock()
                 tablet.ask('am force-stop ' + GAME + '; sleep ' + str(round(random.uniform(2, 4), 1))

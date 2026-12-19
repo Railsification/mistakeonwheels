@@ -3,7 +3,7 @@
 
 Simulated only: it does not prove behaviour on the real game or tablet.
 """
-__version__ = '1.2.0'
+__version__ = '1.3.0'
 
 import importlib.util
 import unittest
@@ -48,7 +48,7 @@ class Tab:
         return ''
 
     def screen(self):
-        return np.zeros((10, 10, 3), np.uint8)
+        return np.full((100, 60, 3), 160 if self.w.bright else 55, np.uint8)
 
     def abroad(self, rgb):
         return False
@@ -60,6 +60,7 @@ class Tab:
 class World:
     def __init__(self):
         self.asleep, self.front, self.on_map, self.gone = False, scan.GAME, True, False
+        self.bright = True
         self.commands, self.closed = [], 0
 
 
@@ -113,19 +114,29 @@ class RescueTests(unittest.TestCase):
         self.assertTrue(any('monkey -p ' + scan.GAME in c for c in self.world.commands))
         self.assertEqual(self.hot.told, ['opened'])
 
-    def test_steps_up_back_back_then_restart_then_stuck(self):
+    def test_city_gets_world_taps_then_restart_then_stuck(self):
         self.world.on_map = False
         done = [self.look() for _ in range(7)]
-        self.assertEqual(done, ['waiting', 'waiting', 'back', 'waiting', 'back', 'waiting', 'restarted'])
+        self.assertEqual(done, ['waiting', 'world', 'world', 'world', 'world', 'world', 'restarted'])
+        taps = [c for c in self.world.commands if c.startswith('input tap')]
+        self.assertEqual(len(taps), 5)
+        for t in taps:
+            x, y = map(int, t.split()[2:])
+            self.assertTrue(int(.835 * 60) <= x <= int(.89 * 60) and int(.945 * 100) <= y <= int(.965 * 100))
+        self.assertGreater(len(set(taps)), 1)      # a different spot each time
+        self.assertFalse(any('keyevent 4' in c for c in self.world.commands))   # never Back on the city
         self.assertTrue(any('force-stop ' + scan.GAME in c for c in self.world.commands))
-        # Within two hours of a restart it does not restart again; it reports stuck once.
         done = [self.look() for _ in range(9)]
         self.assertEqual(done.count('restarted'), 0)
         self.assertEqual(self.hot.told.count('stuck'), 1)
-        self.assertEqual(self.hot.told[:2], ['back', 'restarted'])
-        # Two hours on it may reopen the game again.
         self.clock.t += 2 * 60 * 60
         self.assertEqual(self.look(), 'restarted')
+
+    def test_dimmed_box_gets_back(self):
+        self.world.on_map, self.world.bright = False, False
+        self.assertEqual([self.look(), self.look()], ['waiting', 'back'])
+        self.assertTrue(any(c == 'input keyevent 4' for c in self.world.commands))
+        self.assertFalse(any(c.startswith('input tap') for c in self.world.commands))
 
     def test_sends_pictures_of_the_stuck_screen(self):
         self.world.on_map = False
@@ -141,7 +152,7 @@ class RescueTests(unittest.TestCase):
             self.look()
         self.world.on_map = True
         self.assertEqual(self.look(), 'home')
-        self.assertEqual(self.hot.told, ['back', 'home'])
+        self.assertEqual(self.hot.told, ['world', 'home'])
         self.world.on_map = False
         self.assertEqual(self.look(), 'waiting')
 
