@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.5.8'
+__version__ = '1.5.9'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -548,6 +548,12 @@ class RonCogTests(unittest.TestCase):
         bad.headers = {'Authorization': 'Bearer wrong'}
         with self.assertRaises(ron.web.HTTPUnauthorized):
             run(self.cog.rescue(bad))
+
+    def test_rescue_look_is_logged_not_posted(self):
+        run(self.cog.rescue(FakeRequest({'stage': 'look', 'detail': 'waiting; away 1'})))
+        for gid in (111, 222):
+            self.assertEqual([d for d in self.cog._read(gid)['deliveries'].values()
+                              if d['data'].get('notice_type') == 'rescue'], [])
 
     # ---- prefix commands ---------------------------------------------------------------
     def test_prefix_commands_require_manage_server(self):

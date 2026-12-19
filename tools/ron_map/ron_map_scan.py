@@ -21,7 +21,10 @@ it. If the game is open but has not shown the World Map for a long stretch it pr
 Back again, then closes and reopens the game, and tells HotBot (which posts in Ron's Discord channel).
 Ron's own monitor then takes the tablet from the World Map as usual.
 1.19.1: the watchdog looks straight after every scan attempt ends (a lost scan is the moment the tablet
-most needs it) and counts a lost scan as time away from the map, so Back and reopening come sooner. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
+most needs it) and counts a lost scan as time away from the map, so Back and reopening come sooner.
+1.19.2: two scans in a row that cannot move the map at all mean the game is frozen or covered, even if the
+map coordinates still show underneath, so the watchdog reopens the game (still at most once every two hours).
+Every look is also logged to HotBot (not posted) so a failed rescue can be seen from Railway. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
 that is the only way this tablet accepts two fingers, and because it is many times faster.
 """
 import base64
@@ -49,7 +52,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.19.1'
+__version__ = '1.19.2'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1965,6 +1968,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep, route=None, cells=None):
         shutil.rmtree(folder, ignore_errors=True)
         bundle.unlink(missing_ok=True)
         hot.status(ident, *end)
+    return end[0]
 
 
 def newer(text):
@@ -2018,6 +2022,7 @@ class Rescue:
     def __init__(self, hot, make_tablet=None, clock=time.time):
         self.hot, self.make_tablet, self.clock = hot, make_tablet or Tablet, clock
         self.away, self.next_look, self.restarted, self.told = 0, clock() + random.uniform(60, 180), float('-inf'), ''
+        self.lost = 0
 
     def due(self):
         return self.clock() >= self.next_look
@@ -2033,7 +2038,34 @@ class Rescue:
             say('rescue report not delivered:', e)
 
     def look(self):
-        """One look and at most one action. Returns what it did."""
+        """One look and at most one action. Returns what it did, and logs it to HotBot."""
+        done = self._look()
+        try:
+            self.hot.rescue('look', f'{done}; away {self.away}; lost scans {self.lost}')
+        except (OSError, ValueError) as e:
+            say('rescue log not delivered:', e)
+        return done
+
+    def frozen(self):
+        """Two lost scans in a row: the map would not move at all. Reopen the game if allowed."""
+        self.lost += 1
+        if self.lost < 2 or self.clock() - self.restarted <= self.RESTART_GAP:
+            return False
+        tablet = self.make_tablet()
+        try:
+            tablet.connect()
+            tablet.ask('am force-stop ' + GAME + '; sleep ' + str(round(random.uniform(2, 4), 1))
+                       + '; monkey -p ' + GAME + ' -c android.intent.category.LAUNCHER 1')
+        except TabletError as e:
+            say('rescue reopen:', e)
+            return False
+        finally:
+            tablet.close()
+        self.restarted, self.lost, self.away = self.clock(), 0, 0
+        self.tell('restarted', 'The map would not move for two scans in a row, so Ron closed and reopened the game.')
+        return True
+
+    def _look(self):
         self.next_look = self.clock() + random.uniform(180, 360)
         tablet = self.make_tablet()
         try:
@@ -2098,8 +2130,15 @@ def main():
                 checked = time.time()
                 update()
             if job:
-                do_job(hot, job['id'], route=job.get('route'), cells=job.get('cells'))
+                ended = do_job(hot, job['id'], route=job.get('route'), cells=job.get('cells'))
                 checked = 0.0   # a fix may be waiting on GitHub
+                if ended == 'lost':
+                    try:
+                        rescue.frozen()
+                    except Exception as e:      # the watchdog must never take the scanner down
+                        say('rescue failed:', repr(e))
+                else:
+                    rescue.lost = 0
                 rescue.away += 1                # a scan that ended is usually a scan that got lost
                 rescue.next_look = time.time() + random.uniform(5, 20)
             elif rescue.due():

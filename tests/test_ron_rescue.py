@@ -3,7 +3,7 @@
 
 Simulated only: it does not prove behaviour on the real game or tablet.
 """
-__version__ = '1.0.0'
+__version__ = '1.1.0'
 
 import importlib.util
 import unittest
@@ -65,10 +65,13 @@ class World:
 
 class Hot:
     def __init__(self):
-        self.told = []
+        self.told, self.looks = [], []
 
     def rescue(self, stage, detail):
-        self.told.append(stage)
+        if stage == 'look':
+            self.looks.append(detail)
+        else:
+            self.told.append(stage)
         return {'ok': True}
 
 
@@ -141,6 +144,26 @@ class RescueTests(unittest.TestCase):
         self.hot.rescue = broken
         self.world.front = 'com.sec.android.app.launcher'
         self.assertEqual(self.look(), 'opened')
+
+    def test_every_look_is_logged(self):
+        self.look()
+        self.look()
+        self.assertEqual(len(self.hot.looks), 2)
+        self.assertTrue(self.hot.looks[0].startswith('home'))
+
+    def test_two_frozen_scans_reopen_the_game(self):
+        self.assertFalse(self.r.frozen())
+        self.assertFalse(any('force-stop' in c for c in self.world.commands))
+        self.assertTrue(self.r.frozen())
+        self.assertTrue(any('force-stop ' + scan.GAME in c for c in self.world.commands))
+        self.assertEqual(self.hot.told, ['restarted'])
+        # Not again within two hours.
+        self.assertFalse(self.r.frozen())
+        self.assertFalse(self.r.frozen())
+        self.assertEqual(sum('force-stop' in c for c in self.world.commands), 1)
+        self.clock.t += 2 * 60 * 60 + 1
+        self.r.lost = 1
+        self.assertTrue(self.r.frozen())
 
     def test_looks_are_spread_at_random(self):
         gaps = set()

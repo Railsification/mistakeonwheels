@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.13.0'
+__version__ = '1.13.1'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,8 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.13.1: rescue 'look' reports are only logged, never posted. A failed automatic banner sweep is no longer
+retried each time a newer scanner arrives (it kept Ron's monitor paused for hours).
 v1.13.0: POST /ron/rescue. The Pi's rescue watchdog (map scanner 1.19.0) reports when it woke the tablet,
 opened the game, pressed Back or reopened the game to get Ron home; each is posted in Ron's channels.
 v1.12.1: Ron types "Ron: Help All is now ON/OFF" in Alliance Chat whenever the Pi reports that
@@ -225,6 +227,7 @@ RESCUE_STAGES = {
  'restarted': 'Ron closed and reopened the game to get back to the World Map.',
  'stuck': 'Ron cannot get the tablet back to the World Map.',
  'home': 'The tablet is back on the World Map.',
+ 'look': '',
 }
 CONTROL_JOBS = {'help_control', 'monitor_control'}
 ALL_JOBS = JOBS | CONTROL_JOBS
@@ -2433,7 +2436,8 @@ class RonBurgundyCog(commands.Cog):
     outdated = m.get('state') == 'completed' and version(m.get('scanner')) < least <= version(agent)
     m['scanner'] = agent
     failed_at = parsed_utc(m.get('created_utc'))
-    if (m.get('state') == 'failed' or outdated) and failed_at and now - failed_at < MAP_RETRY_WINDOW:
+    if ((m.get('state') == 'failed' or outdated) and failed_at and now - failed_at < MAP_RETRY_WINDOW
+        and not (m.get('kind') == 'banners' and m.get('banners_auto'))):
      was_on = self._map_monitor_on() or bool(m.get('restore'))
      m.update(state='queued', detail='Trying again with the updated scanner', offered_after=utcnow(),
               restore=was_on, monitor_touched=False, recoveries=0, posted=[], zip=None, stop=False, notify=False)
@@ -2517,6 +2521,8 @@ class RonBurgundyCog(commands.Cog):
    raise web.HTTPBadRequest(text='Invalid stage')
   text = ' '.join(str(d.get('detail') or '').split())[:300] or RESCUE_STAGES[stage]
   info(f'Ron rescue: {stage} - {text}')
+  if stage == 'look':
+   return web.json_response({'ok': True})
   async with self._lock:
    for gid in self._guild_ids():
     b = self._read(gid)
