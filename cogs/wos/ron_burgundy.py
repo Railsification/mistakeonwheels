@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.12.0'
+__version__ = '1.12.1'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,8 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.12.1: Ron types "Ron: Help All is now ON/OFF" in Alliance Chat whenever the Pi reports that
+Help All actually switched (from Discord, WoS chat or the dashboard), so the alliance can see it.
 v1.12.0: `!ron map banners` sweeps every bit of land at the close zoom where each banner shows its
 "[TAG]Alliance Banner" name. HotBot reads the names with tesseract as the views arrive and posts
 banners.json at the end, for the territory planner. Runs once by itself when scanner 1.18.0 reports in.
@@ -1092,6 +1094,9 @@ class RonBurgundyCog(commands.Cog):
     accepted = True
     was_new = item.get('kind') == 'chat' and any(
      item.get('id') not in states.setdefault(gid, self._read(gid))['updated_ids'] for gid in targets)
+    caps_new = item.get('kind') == 'capabilities' and any(
+     item.get('id') not in states.setdefault(gid, self._read(gid))['updated_ids'] for gid in targets)
+    healer_before = self._healer_state(states, targets) if caps_new else None
     for gid in targets:
      b = states.setdefault(gid, self._read(gid))
      result = self._apply_update(b, item, gid)
@@ -1104,6 +1109,8 @@ class RonBurgundyCog(commands.Cog):
      if was_new:
       # One tablet, one reply: decided once across every configured guild.
       changed.update(self._chat_followups(item, states, guild_ids))
+     if caps_new:
+      changed.update(self._helpall_announce(healer_before, states, targets, guild_ids))
      # The daily Stamina/Arena chat line is now typed once by _daily_reset_tick()
      # together with the combined Discord message (see routine_chat_reminder()).
    # All guild state (including queued deliveries) is durable before ack.
@@ -1404,6 +1411,34 @@ class RonBurgundyCog(commands.Cog):
   b['revision'] = int(b['revision']) + 1
   self._change.set()
   self._change = asyncio.Event()
+
+ def _healer_state(self, states, guild_ids):
+  """Last reported Help All state (True/False), or None if the Pi never reported one."""
+  for gid in guild_ids:
+   caps = states.setdefault(gid, self._read(gid)).get('bridge_capabilities') or {}
+   if 'healer_enabled' in caps:
+    return bool(caps['healer_enabled'])
+  return None
+
+ def _helpall_announce(self, before, states, targets, guild_ids):
+  """Type one Alliance Chat line when the Pi reports Help All really switched.
+
+  The first report after setup only sets the baseline. The line is queued once,
+  in one guild, because every guild shares the same tablet, and only when Send
+  is calibrated (never queue text the tablet cannot type).
+  """
+  after = self._healer_state(states, targets)
+  if before is None or after is None or before == after:
+   return set()
+  caps = {}
+  for gid in targets:
+   caps.update(states.setdefault(gid, self._read(gid)).get('bridge_capabilities') or {})
+  if not caps.get('chat_send_calibrated'):
+   return set()
+  home_gid = self._job_home(states, guild_ids)
+  home = states.setdefault(home_gid, self._read(home_gid))
+  self._append_chat_job(home, 'Ron: Help All is now ' + ('ON' if after else 'OFF') + '.', minutes=10)
+  return {home_gid}
 
  def _chat_followups(self, item, states, guild_ids):
   """One decision per WoS chat reading: read-only replies and Help All control.

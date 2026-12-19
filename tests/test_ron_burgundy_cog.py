@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.5.6'
+__version__ = '1.5.7'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -500,6 +500,35 @@ class RonCogTests(unittest.TestCase):
         self.sync(chat_item('chat_00000000007', '!ron helpall status'))
         self.assertEqual(self.jobs('help_control'), [])
         self.assertIn('Help All is ON', self.jobs('chat_send')[0]['text'])
+
+    def test_helpall_switch_is_announced_once_in_alliance_chat(self):
+        # First report is only the baseline: nothing typed.
+        self.sync({'id': 'caps_0000000010', 'kind': 'capabilities',
+                   'data': {'chat_send_calibrated': True, 'healer_enabled': False}})
+        self.assertEqual(self.jobs('chat_send'), [])
+        # Same state again: nothing typed.
+        self.sync({'id': 'caps_0000000011', 'kind': 'capabilities',
+                   'data': {'chat_send_calibrated': True, 'healer_enabled': False}})
+        self.assertEqual(self.jobs('chat_send'), [])
+        # Real switch to ON: exactly one line, across every guild.
+        on = {'id': 'caps_0000000012', 'kind': 'capabilities',
+              'data': {'chat_send_calibrated': True, 'healer_enabled': True}}
+        self.sync(on)
+        self.assertEqual([j['text'] for j in self.jobs('chat_send')], ['Ron: Help All is now ON.'])
+        # The Pi resending the same report (retry/restart) must not type it twice.
+        self.sync(on)
+        self.assertEqual(len(self.jobs('chat_send')), 1)
+        # Switch to OFF is announced too.
+        self.sync({'id': 'caps_0000000013', 'kind': 'capabilities',
+                   'data': {'chat_send_calibrated': True, 'healer_enabled': False}})
+        self.assertEqual([j['text'] for j in self.jobs('chat_send')][-1], 'Ron: Help All is now OFF.')
+
+    def test_helpall_switch_not_queued_when_send_uncalibrated(self):
+        self.sync({'id': 'caps_0000000020', 'kind': 'capabilities',
+                   'data': {'chat_send_calibrated': False, 'healer_enabled': False}})
+        self.sync({'id': 'caps_0000000021', 'kind': 'capabilities',
+                   'data': {'chat_send_calibrated': False, 'healer_enabled': True}})
+        self.assertEqual(self.jobs('chat_send'), [])
 
     # ---- prefix commands ---------------------------------------------------------------
     def test_prefix_commands_require_manage_server(self):
