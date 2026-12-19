@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.5.11'
+__version__ = '1.5.12'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -240,6 +240,17 @@ class RonCogTests(unittest.TestCase):
         importlib.reload(ron)
         self.bot = FakeBot({111: None, 222: None})
         self.cog = ron.RonBurgundyCog(self.bot)
+        self._pin_ticks()
+
+    def _pin_ticks(self):
+        # Ticks the cog runs by itself (after a sync) use the real clock; pin them to midday UTC so
+        # the 23:45 UTC "Before reset" message cannot fire in the middle of unrelated tests.
+        for name in ('_daily_reset_tick', '_tyrant_likes_tick'):
+            real = getattr(self.cog, name)
+
+            def pinned(now=None, _real=real):
+                return _real(now or datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0))
+            setattr(self.cog, name, pinned)
 
     def tearDown(self):
         os.chdir(_TMP.name)
@@ -349,6 +360,7 @@ class RonCogTests(unittest.TestCase):
         # a late Pi notice and a restart change nothing
         self.pi_daily(fake_now, self.daily_item('arena_0000000001', 'Arena', reset))
         self.cog = ron.RonBurgundyCog(self.bot)
+        self._pin_ticks()
         run(self.cog._daily_reset_tick(fake_now + timedelta(minutes=5)))
         self.assertEqual(len(self.bot.channels[1110].sent), 1)
         self.assertEqual(len(self.jobs('chat_send')), 1)
@@ -784,6 +796,7 @@ class RemindCommandTests(RonCogTests):
         self.assertEqual(chat[0]['expires_utc'], '2026-10-26T00:00:00+00:00')
         # restart: a fresh cog reading the same files does not post the day again
         self.cog = ron.RonBurgundyCog(self.bot)
+        self._pin_ticks()
         run(self.cog._tyrant_likes_tick(day.replace(hour=23, minute=50)))
         self.assertEqual(len(self.bot.channels[1110].sent), 1)
         self.assertEqual(len([j for j in self.jobs('chat_send') if j['id'].startswith('chat_tyrantlike_')]), 1)
