@@ -19,7 +19,9 @@ HotBot as one ZIP.
 a random time, it looks once. If the screen is asleep it wakes it; if the game is not in front it opens
 it. If the game is open but has not shown the World Map for a long stretch it presses Back, then later
 Back again, then closes and reopens the game, and tells HotBot (which posts in Ron's Discord channel).
-Ron's own monitor then takes the tablet from the World Map as usual. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
+Ron's own monitor then takes the tablet from the World Map as usual.
+1.19.1: the watchdog looks straight after every scan attempt ends (a lost scan is the moment the tablet
+most needs it) and counts a lost scan as time away from the map, so Back and reopening come sooner. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
 that is the only way this tablet accepts two fingers, and because it is many times faster.
 """
 import base64
@@ -47,7 +49,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.19.0'
+__version__ = '1.19.1'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -2098,7 +2100,8 @@ def main():
             if job:
                 do_job(hot, job['id'], route=job.get('route'), cells=job.get('cells'))
                 checked = 0.0   # a fix may be waiting on GitHub
-                rescue.next_look = time.time() + random.uniform(120, 240)
+                rescue.away += 1                # a scan that ended is usually a scan that got lost
+                rescue.next_look = time.time() + random.uniform(5, 20)
             elif rescue.due():
                 try:
                     rescue.look()
