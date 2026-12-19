@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.13.4'
+__version__ = '1.13.5'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,7 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.13.5: rescue stage 'cancel' (Ron tapped Cancel on the Quit game? box).
 v1.13.4: rescue stage 'world' (Ron tapped the World button).
 v1.13.3: the rescue picture and the banner sweep reads were refused as too large (413) by the 96 KB
 request limit; both now stream the picture in like the map pictures do.
@@ -229,6 +230,7 @@ RESCUE_STAGES = {
  'opened': 'The game was not on screen, so Ron opened it.',
  'back': 'A box was open over the game, so Ron pressed Back to close it.',
  'world': 'The tablet was not on the World Map, so Ron tapped the World button.',
+ 'cancel': 'Ron tapped Cancel on the Quit game? box.',
  'restarted': 'Ron closed and reopened the game to get back to the World Map.',
  'stuck': 'Ron cannot get the tablet back to the World Map.',
  'home': 'The tablet is back on the World Map.',

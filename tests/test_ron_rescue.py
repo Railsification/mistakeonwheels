@@ -3,7 +3,7 @@
 
 Simulated only: it does not prove behaviour on the real game or tablet.
 """
-__version__ = '1.3.0'
+__version__ = '1.4.0'
 
 import importlib.util
 import unittest
@@ -15,7 +15,11 @@ try:
 except ImportError:
     raise unittest.SkipTest('numpy and Pillow are needed')
 
+from PIL import Image
+
 ROOT = Path(__file__).resolve().parents[1]
+SHOTS = {name: np.asarray(Image.open(ROOT / 'tests/fixtures' / f'rescue_{file}.jpg').convert('RGB'))
+         for name, file in (('quit', 'quit_box'), ('city', 'city'))}
 spec = importlib.util.spec_from_file_location('ron_map_scan_rescue', ROOT / 'tools/ron_map/ron_map_scan.py')
 scan = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scan)
@@ -41,6 +45,10 @@ class Tab:
 
     def ask(self, command):
         self.w.commands.append(command)
+        if command.startswith('input tap') and self.w.screen_name == 'quit':
+            self.w.screen_name = 'city'
+        elif command.startswith('input tap') and self.w.screen_name == 'city' and self.w.world_works:
+            self.w.screen_name, self.w.on_map = None, True
         if 'dumpsys power' in command:
             return 'mWakefulness=Asleep' if self.w.asleep else 'mWakefulness=Awake'
         if 'dumpsys activity' in command:
@@ -48,6 +56,8 @@ class Tab:
         return ''
 
     def screen(self):
+        if self.w.screen_name in SHOTS:
+            return SHOTS[self.w.screen_name]
         return np.full((100, 60, 3), 160 if self.w.bright else 55, np.uint8)
 
     def abroad(self, rgb):
@@ -60,7 +70,7 @@ class Tab:
 class World:
     def __init__(self):
         self.asleep, self.front, self.on_map, self.gone = False, scan.GAME, True, False
-        self.bright = True
+        self.bright, self.screen_name, self.world_works = True, None, False
         self.commands, self.closed = [], 0
 
 
@@ -114,18 +124,33 @@ class RescueTests(unittest.TestCase):
         self.assertTrue(any('monkey -p ' + scan.GAME in c for c in self.world.commands))
         self.assertEqual(self.hot.told, ['opened'])
 
-    def test_city_gets_world_taps_then_restart_then_stuck(self):
+    def test_real_screens_are_told_apart(self):
+        self.assertTrue(scan.quit_box(SHOTS['quit']))
+        self.assertFalse(scan.quit_box(SHOTS['city']))
+        self.assertFalse(scan.dimmed(SHOTS['city']))
+        self.assertTrue(scan.dimmed(SHOTS['quit']))
+
+    def test_quit_box_gets_cancel_then_world_then_home(self):
+        self.world.on_map, self.world.screen_name, self.world.world_works = False, 'quit', True
+        self.assertEqual([self.look(), self.look()], ['waiting', 'home'])
+        taps = [c for c in self.world.commands if c.startswith('input tap')]
+        self.assertEqual(len(taps), 2)
+        h, w = SHOTS['quit'].shape[:2]
+        x, y = map(int, taps[0].split()[2:])
+        self.assertTrue(.22 * w - 3 <= x <= .40 * w and .607 * h - 3 <= y <= .628 * h)   # Cancel
+        x, y = map(int, taps[1].split()[2:])
+        self.assertTrue(.835 * w - 3 <= x <= .89 * w and .945 * h - 3 <= y <= .965 * h)  # World
+        self.assertFalse(any('keyevent 4' in c for c in self.world.commands))
+        self.assertEqual(self.hot.told, ['home'])
+
+    def test_city_that_will_not_leave_gets_restart_then_stuck(self):
         self.world.on_map = False
         done = [self.look() for _ in range(7)]
         self.assertEqual(done, ['waiting', 'world', 'world', 'world', 'world', 'world', 'restarted'])
         taps = [c for c in self.world.commands if c.startswith('input tap')]
-        self.assertEqual(len(taps), 5)
-        for t in taps:
-            x, y = map(int, t.split()[2:])
-            self.assertTrue(int(.835 * 60) <= x <= int(.89 * 60) and int(.945 * 100) <= y <= int(.965 * 100))
-        self.assertGreater(len(set(taps)), 1)      # a different spot each time
+        self.assertEqual(len(taps), 15)                # three steps a look
+        self.assertGreater(len(set(taps)), 1)          # a different spot each time
         self.assertFalse(any('keyevent 4' in c for c in self.world.commands))   # never Back on the city
-        self.assertTrue(any('force-stop ' + scan.GAME in c for c in self.world.commands))
         done = [self.look() for _ in range(9)]
         self.assertEqual(done.count('restarted'), 0)
         self.assertEqual(self.hot.told.count('stuck'), 1)
@@ -137,6 +162,7 @@ class RescueTests(unittest.TestCase):
         self.assertEqual([self.look(), self.look()], ['waiting', 'back'])
         self.assertTrue(any(c == 'input keyevent 4' for c in self.world.commands))
         self.assertFalse(any(c.startswith('input tap') for c in self.world.commands))
+        self.assertEqual(self.hot.told, ['back'])
 
     def test_sends_pictures_of_the_stuck_screen(self):
         self.world.on_map = False

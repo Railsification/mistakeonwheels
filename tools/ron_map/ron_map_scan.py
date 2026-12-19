@@ -30,7 +30,10 @@ HotBot posts in Ron's channel, so the screen Ron cannot get past can be seen.
 1.20.0: Back on the city screen opens "Quit game?", which is how 1.19.x left the game stuck. Now, off the map
 for two looks in a row: if the screen is dimmed (a popup or the Quit game? box is open) it presses Back to
 close it; otherwise (the city, or any undimmed screen) it taps the World button, at a random spot inside it.
-It never presses Back on an undimmed screen. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
+It never presses Back on an undimmed screen.
+1.21.0: the "Quit game?" box ignores Back, so the rescue now spots it (orange Cancel, blue Confirm) and taps
+Cancel. One look also carries on step by step (Cancel, then World, then check) instead of waiting minutes
+between steps. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
 that is the only way this tablet accepts two fingers, and because it is many times faster.
 """
 import base64
@@ -58,7 +61,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.20.0'
+__version__ = '1.21.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -2023,6 +2026,31 @@ def check():
 WORLD_BUTTON = ((.835, .89), (.945, .965))   # share of screen width / height: the World button, bottom right
 
 
+CANCEL_BUTTON = ((.22, .40), (.607, .628))   # the orange Cancel of the "Quit game?" box
+
+
+def share(rgb, box, test):
+    h, w = rgb.shape[:2]
+    (x0, x1), (y0, y1) = box
+    part = rgb[int(h * y0):max(int(h * y1), int(h * y0) + 1), int(w * x0):max(int(w * x1), int(w * x0) + 1)].astype(int)
+    r, g, b = part[..., 0], part[..., 1], part[..., 2]
+    return float(test(r, g, b).mean())
+
+
+def quit_box(rgb):
+    """The "Quit game?" box: an orange Cancel button left of a blue Confirm button."""
+    orange = share(rgb, ((.18, .44), (.60, .635)), lambda r, g, b: (r > 200) & (g > 70) & (g < 150) & (b < 80))
+    blue = share(rgb, ((.55, .80), (.60, .635)), lambda r, g, b: (b > 190) & (r < 150))
+    return orange > .4 and blue > .4
+
+
+def tap_in(tablet, rgb, box):
+    h, w = rgb.shape[:2]
+    x = int(w * random.uniform(*box[0]))
+    y = int(h * random.uniform(*box[1]))
+    tablet.ask(f'input tap {x} {y}')
+
+
 def dimmed(rgb):
     """A popup or the Quit game? box darkens the whole game behind it (about 60 against about 160)."""
     top = rgb[: rgb.shape[0] * 35 // 100]
@@ -2091,6 +2119,31 @@ class Rescue:
         except Exception as e:      # a picture is a nice-to-have, never a reason to stop
             say('rescue picture not delivered:', e)
 
+    def steps(self, tablet, rgb, most=3):
+        """Up to three steps in one look: close a box, tap World, check the map again."""
+        done = []
+        for _ in range(most):
+            time.sleep(random.uniform(.5, 1.6))
+            if quit_box(rgb):
+                tap_in(tablet, rgb, CANCEL_BUTTON)
+                done.append('cancel')
+            elif dimmed(rgb):
+                tablet.ask('input keyevent 4')
+                done.append('back')
+            else:
+                tap_in(tablet, rgb, WORLD_BUTTON)
+                done.append('world')
+            time.sleep(random.uniform(2.2, 3.8))
+            rgb = tablet.screen()
+            if tablet.digits.coordinates(rgb) is not None or tablet.abroad(rgb):
+                self.away, self.told = 0, ''
+                self.tell('home', 'Ron got the tablet back to the World Map (' + ', then '.join(done) + ').')
+                return 'home'
+        words = {'cancel': 'tapped Cancel on the Quit game? box', 'back': 'pressed Back to close a box',
+                 'world': 'tapped the World button'}
+        self.tell(done[-1], 'The tablet was not on the World Map, so Ron ' + ', then '.join(words[d] for d in done) + '.')
+        return done[-1]
+
     def _look(self):
         self.next_look = self.clock() + random.uniform(180, 360)
         tablet = self.make_tablet()
@@ -2121,17 +2174,7 @@ class Rescue:
             if self.away == self.ACT_AT or (self.away >= self.RESTART_AT and self.told != 'stuck'):
                 self.picture(rgb)
             if self.ACT_AT <= self.away < self.RESTART_AT:
-                time.sleep(random.uniform(.4, 1.6))
-                if dimmed(rgb):
-                    tablet.ask('input keyevent 4')
-                    self.tell('back', 'A box was open over the game, so Ron pressed Back to close it.')
-                    return 'back'
-                h, w = rgb.shape[:2]
-                x = int(w * random.uniform(*WORLD_BUTTON[0]))
-                y = int(h * random.uniform(*WORLD_BUTTON[1]))
-                tablet.ask(f'input tap {x} {y}')
-                self.tell('world', 'The tablet was not on the World Map, so Ron tapped the World button.')
-                return 'world'
+                return self.steps(tablet, rgb)
             if self.away >= self.RESTART_AT and self.clock() - self.restarted > self.RESTART_GAP:
                 self.restarted = self.clock()
                 tablet.ask('am force-stop ' + GAME + '; sleep ' + str(round(random.uniform(2, 4), 1))
