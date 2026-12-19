@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.11.8'
+__version__ = '1.12.0'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,9 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.12.0: `!ron map banners` sweeps every bit of land at the close zoom where each banner shows its
+"[TAG]Alliance Banner" name. HotBot reads the names with tesseract as the views arrive and posts
+banners.json at the end, for the territory planner. Runs once by itself when scanner 1.18.0 reports in.
 v1.11.7: `!ron map nodes` follows the new APX roads.
 v1.11.6: needs scanner 1.17.3, which does not mistake dark ground at night for a button.
 v1.11.5: needs scanner 1.17.2, which checks the Resources panel before it starts on the nodes.
@@ -104,6 +107,107 @@ MAP_NODE_ROUTE = [
  [[318, 655], [318, 577], [262, 521], [234, 490], [178, 465], [143, 430], [143, 330], [143, 240], [143, 160]],
  [[171, 250], [237, 262], [290, 300], [320, 325]], [[143, 430], [143, 520]],
 ]
+MAP_BANNER_DATA = 'ron_map_banners.json'
+MAP_BANNER_TAG = 'sweep-1'                 # the banner sweep runs by itself once for each tag
+MAP_LABEL_LIFT = .035                      # a name sits this far (share of screen height) below its banner
+
+
+def scanner_version(name):
+ """(1, 18, 0) from 'ron-map-scan/1.18.0'; (0, 0, 0) for anything else."""
+ found = re.fullmatch(r'ron-map-scan/(\d+)\.(\d+)\.(\d+)', str(name or ''))
+ return tuple(map(int, found.groups())) if found else (0, 0, 0)
+
+
+LABEL_KINDS = ('Banner', 'Farm', 'Sawmill', 'Coal', 'Iron', 'Hq', 'Trap')
+
+
+def parse_labels(words):
+ """[(tag, kind, x, y)] from tesseract words: dicts with text, left, top, width, height.
+
+ A name reads "[TAG]Alliance Banner". Tesseract often loses a bracket or splits the tag off, so
+ "Alliance" is found first and the tag is the letters just before it."""
+ import difflib
+ out = []
+ for w in words:
+  m = re.search(r'A[lI1|i]{1,2}[il1|]a?n[ce]{1,2}', w['text'])
+  if not m:
+   continue
+  h = max(8, w['height'])
+  line = lambda v: abs(v['top'] - w['top']) < .7 * h
+  tag = re.sub(r'[^A-Za-z0-9]', '', w['text'][:m.start()].replace('J', ']').split(']')[0] if ']' in w['text'][:m.start()].replace('J', ']') else w['text'][:m.start()])[-4:]
+  left = w['left']
+  if len(tag) < 2:
+   before = [v for v in words if line(v) and 0 <= w['left'] - (v['left'] + v['width']) < 1.5 * h]
+   if not before:
+    continue
+   v = max(before, key=lambda v: v['left'])
+   tag, left = re.sub(r'[^A-Za-z0-9]', '', v['text'])[-4:], v['left']
+  if len(tag) < 2:
+   continue
+  kind, right = re.sub(r'[^A-Za-z]', '', w['text'][m.end():]), w['left'] + w['width']
+  if not kind:
+   after = sorted((v for v in words if line(v) and 0 <= v['left'] - right < 2.5 * h), key=lambda v: v['left'])
+   if not after:
+    continue
+   kind, right = re.sub(r'[^A-Za-z]', '', after[0]['text']), after[0]['left'] + after[0]['width']
+  best = difflib.get_close_matches(kind.capitalize()[:8], LABEL_KINDS, 1, .5)
+  if not best:
+   continue
+  out.append((tag, best[0], (left + right) / 2, w['top'] + h / 2))
+ return out
+
+
+def read_view(data):
+ """Tesseract over one close-up view, three ways: [(tag, kind, x, y)] and the picture size."""
+ import pytesseract
+ from PIL import Image
+ import numpy as np
+ img = Image.open(io.BytesIO(data)).convert('RGB')
+ a = np.asarray(img)
+ found = []
+ gray = img.convert('L')
+ passes = ((gray.resize((int(img.width * 1.5), int(img.height * 1.5))), 1.5),     # reads most names
+           (Image.fromarray(255 - a[:, :, 0]), 1.0),                              # yellow and white names
+           (Image.fromarray(np.where(a.max(2) >= 212, 0, 255).astype(np.uint8)), 1.0))
+ for pic, k in passes:
+  d = pytesseract.image_to_data(pic, config='--psm 11', output_type=pytesseract.Output.DICT)
+  words = [{'text': t, 'left': l / k, 'top': tp / k, 'width': w / k, 'height': h / k}
+           for t, l, tp, w, h in zip(d['text'], d['left'], d['top'], d['width'], d['height']) if str(t).strip()]
+  for f in parse_labels(words):
+   if not any(g[1] == f[1] and abs(g[2] - f[2]) < 60 and abs(g[3] - f[3]) < 25 for g in found):
+    found.append(f)
+ return found, img.size
+
+
+def merge_labels(items, found, at, off, size):
+ """Add names read on one view to items [[tag, kind, x, y, seen, votes]]. Returns how many were read.
+
+ The same banner shows on several views; its tag is whatever was read most often."""
+ w, h = size
+ for tag, kind, px, py in found:
+  dx, dy = px - w / 2, py - h / 2 - MAP_LABEL_LIFT * h
+  x = at[0] + off[0][0] * dx + off[0][1] * dy
+  y = at[1] + off[1][0] * dx + off[1][1] * dy
+  for it in items:
+   if it[1] == kind and max(abs(it[2] - x), abs(it[3] - y)) <= 2.5:
+    while len(it) < 6:
+     it.append({it[0]: it[4]})
+    it[2], it[3], it[4] = (it[2] * it[4] + x) / (it[4] + 1), (it[3] * it[4] + y) / (it[4] + 1), it[4] + 1
+    it[5][tag] = it[5].get(tag, 0) + 1
+    it[0] = max(it[5], key=it[5].get)
+    break
+  else:
+   items.append([tag, kind, x, y, 1, {tag: 1}])
+ return len(found)
+
+
+def banners_file(items, made):
+ """What the territory planner loads."""
+ rows = [[it[0], it[1], round(it[2]), round(it[3])] for it in items]
+ return json.dumps({'made': made, 'banners': [[t, x, y] for t, k, x, y in rows if k == 'Banner'],
+                    'other': [r for r in rows if r[1] != 'Banner']}, separators=(',', ':')).encode()
+
+
 MAP_RETRY_WINDOW = timedelta(hours=24)     # a newer scanner may retry a scan that failed this recently
 MAP_IMAGE_MAX = 8 * 1024 * 1024
 MAP_ZIP_MAX = 250 * 1024 * 1024           # the Railway volume is 500 MB
@@ -667,6 +771,7 @@ class RonBurgundyCog(commands.Cog):
    web.post('/ron/map/image', self.map_image),
    web.post('/ron/map/zip', self.map_zip),
    web.get('/ron/map/file/{name}', self.map_file),
+   web.post('/ron/map/read', self.map_read),
   ])
   runner = web.AppRunner(app, access_log=None)
   await runner.setup()
@@ -2237,12 +2342,15 @@ class RonBurgundyCog(commands.Cog):
         'state': 'queued', 'detail': 'Waiting for the tablet', 'created_utc': utcnow(),
         'offered_after': utcnow(), 'restore': was_on, 'monitor_touched': False, 'recoveries': 0,
         'posted': [], 'stop': False, 'notify': False, 'scanner_seen': m.get('scanner_seen'), 'kind': kind,
+        'banners_auto': m.get('banners_auto'),
         'scanner': m.get('scanner', 'ron-map-scan/1.0.0')}
    if was_on and not self._map_monitor(m, False):
     return 'A Monitor change is already waiting for the Pi. Try again in a minute.'
    self._map_save(m)
   if kind == 'nodes':
    return 'Resource node scan queued. `!ron map status` shows progress.'
+  if kind == 'banners':
+   return 'Banner sweep queued. Ron reads every banner name on the map and posts banners.json at the end. `!ron map status` shows progress.'
   return ('Map scan queued. ' + ('Ron pauses his other jobs, scrolls' if was_on else 'Ron scrolls')
           + ' the whole map and sends one ZIP here at the end. `!ron map status` shows progress.')
 
@@ -2289,12 +2397,64 @@ class RonBurgundyCog(commands.Cog):
      self._map_save(m)
     else:
      save_global_json(MAP_DATA, m)
+   if (m.get('banners_auto') != MAP_BANNER_TAG and m.get('state') not in MAP_ACTIVE and m.get('guild_id')
+       and scanner_version(agent) >= (1, 18, 0) and not m.get('restore') and not m.get('monitor_touched')):
+    was_on = self._map_monitor_on()
+    m = {**{k: m.get(k) for k in ('guild_id', 'channel_id', 'scanner_seen', 'scanner')},
+         'id': 'map_' + secrets.token_hex(12), 'state': 'queued', 'detail': 'Waiting for the tablet',
+         'created_utc': utcnow(), 'offered_after': utcnow(), 'restore': was_on, 'monitor_touched': False,
+         'recoveries': 0, 'posted': [], 'stop': False, 'notify': False, 'kind': 'banners',
+         'banners_auto': MAP_BANNER_TAG}
+    if was_on:
+     self._expire_everywhere()
+     self._map_monitor(m, False)
+    info('Ron map scan: banner sweep queued by itself')
+    self._map_save(m)
    ready = (m.get('state') == 'queued' and not m.get('stop') and after is not None and after <= now
             and not self._map_monitor_on() and not self._active_tablet_job('monitor_control'))
    job = {'id': m['id']} if ready else None
    if job and m.get('kind') == 'nodes':
     job['route'] = MAP_NODE_ROUTE
+   if job and m.get('kind') == 'banners':
+    job['cells'] = self._map_cells()
   return web.json_response({'job': job, 'latest': self._map_latest()})
+
+ def _map_cells(self):
+  try:
+   return json.loads((Path(__file__).resolve().parents[2] / 'tools/ron_map/land_cells.json').read_text('utf-8'))
+  except (OSError, ValueError):
+   return [[r, 0, 119] for r in range(120)]
+
+ async def map_read(self, request):
+  """One close-up view from the banner sweep: read the names on it and add them to the list."""
+  self._auth(request)
+  q = request.query
+  try:
+   at = (int(q.get('x')), int(q.get('y')))
+   off = json.loads(q.get('off') or '')
+   off = [[float(off[0][0]), float(off[0][1])], [float(off[1][0]), float(off[1][1])]]
+  except (TypeError, ValueError, IndexError, KeyError):
+   raise web.HTTPBadRequest(text='Bad view')
+  data = await request.read()
+  if not data or len(data) > 12_000_000:
+   raise web.HTTPBadRequest(text='Bad picture')
+  async with self._lock:
+   m = self._map_read()
+   if not m.get('id') or q.get('id') != m['id'] or m.get('state') not in ('queued', 'running'):
+    return web.json_response({'stop': True, 'labels': 0})
+  try:
+   found, size = await asyncio.get_running_loop().run_in_executor(None, read_view, data)
+  except Exception as exc:
+   err('Ron banner sweep: could not read a view: ' + type(exc).__name__)
+   return web.json_response({'labels': 0, 'total': 0})
+  async with self._lock:
+   b = load_global_json(MAP_BANNER_DATA, {})
+   if not isinstance(b, dict) or b.get('scan') != m['id']:
+    b = {'scan': m['id'], 'items': []}
+   n = merge_labels(b['items'], found, at, off, size)
+   save_global_json(MAP_BANNER_DATA, b)
+   total = sum(1 for it in b['items'] if it[1] == 'Banner')
+  return web.json_response({'labels': n, 'total': total})
 
  async def map_status(self, request):
   self._auth(request)
@@ -2490,7 +2650,11 @@ class RonBurgundyCog(commands.Cog):
     message = (m['guild_id'], m['channel_id'],
                head.get(m['state'], '**Map scan failed.** ') + ('' if m['state'] == 'stopped' else m['detail']))
     z = m.get('zip') or {}
-    if z.get('ready') and m['state'] != 'stopped':
+    if m.get('kind') == 'banners' and m['state'] == 'completed':
+     b = load_global_json(MAP_BANNER_DATA, {})
+     if isinstance(b, dict) and b.get('scan') == m['id']:
+      message += ({'banners': banners_file(b.get('items', []), utcnow())},)
+    elif z.get('ready') and m['state'] != 'stopped':
      message += (z,)
     m['notify'] = False  # saved first, so a restart never posts it twice
    if json.dumps(m, sort_keys=True) != before:
@@ -2501,6 +2665,8 @@ class RonBurgundyCog(commands.Cog):
 
  async def _map_report(self, gid, cid, text, z=None):
   """The one message at the end, with the ZIP or a private link to it."""
+  if z and 'banners' in z:
+   return await self._map_send(gid, cid, text + '\nLoad banners.json in the territory planner with Load Ron\'s scan.', z['banners'], 'banners.json')
   path = self._map_folder() / z['name'] if z else None
   if not path or not path.is_file():
    return await self._map_send(gid, cid, text)
@@ -2528,7 +2694,7 @@ class RonBurgundyCog(commands.Cog):
   if not await self._prefix_manager(ctx):
    return
   if extra:
-   await ctx.send('Usage: `!ron map`, `!ron map nodes`, `!ron map status`, `!ron map stop`')
+   await ctx.send('Usage: `!ron map`, `!ron map nodes`, `!ron map banners`, `!ron map status`, `!ron map stop`')
    return
   await ctx.send(await self._map_start(ctx.guild.id, ctx.channel.id))
 
@@ -2537,6 +2703,12 @@ class RonBurgundyCog(commands.Cog):
   if not await self._prefix_manager(ctx):
    return
   await ctx.send(await self._map_start(ctx.guild.id, ctx.channel.id, 'nodes'))
+
+ @ron_prefix_map.command(name='banners')
+ async def ron_map_banners(self, ctx: commands.Context):
+  if not await self._prefix_manager(ctx):
+   return
+  await ctx.send(await self._map_start(ctx.guild.id, ctx.channel.id, 'banners'))
 
  @ron_prefix_map.command(name='status')
  async def ron_map_status(self, ctx: commands.Context):

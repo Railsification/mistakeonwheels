@@ -890,10 +890,55 @@ class MapScanTests(RonCogTests):
         self.assertEqual(self.cog._map_read()['state'], 'queued')
         self.assertEqual(self.cog._map_read()['kind'], 'nodes')
         self.assertEqual(poll(ron.MAP_SCANNER_MIN)['route'], ron.MAP_NODE_ROUTE)
-        m = self.cog._map_read(); m['state'] = 'completed'; self.cog._map_save(m)
+        m = self.cog._map_read(); m['state'] = 'completed'; m['banners_auto'] = ron.MAP_BANNER_TAG; self.cog._map_save(m)
         self.assertIsNone(poll(ron.MAP_SCANNER_MIN))
         self.assertIsNone(poll('99.0.0'))
         self.assertEqual(self.cog._map_read()['state'], 'completed')
+
+    def test_banner_sweep_runs_once_by_itself_and_posts_banners_json(self):
+        from unittest import mock
+        def poll(version):
+            r = FakeRequest(); r.headers['User-Agent'] = 'ron-map-scan/' + version
+            return body(run(self.cog.map_next(r)))['job']
+        self.start(monitor=False)
+        poll('1.17.5')
+        m = self.cog._map_read(); m['state'] = 'completed'; self.cog._map_save(m)
+        self.assertIsNone(poll('1.17.5'))
+        job = poll('1.18.0')
+        self.assertEqual(self.cog._map_read()['kind'], 'banners')
+        job = job or poll('1.18.0')
+        self.assertTrue(job['cells'])
+        found = [('APX', 'Banner', 600, 960), ('nom', 'Farm', 300, 500)]
+        with mock.patch.object(ron, 'read_view', return_value=(found, (1200, 1920))):
+            r = FakeRequest(query={'id': job['id'], 'x': '500', 'y': '400', 'off': '[[0.02,0.01],[-0.01,0.02]]'})
+            async def read():
+                return b'jpeg'
+            r.read = read
+            got = body(run(self.cog.map_read(r)))
+        self.assertEqual(got['labels'], 2)
+        self.assertEqual(got['total'], 1)
+        sent = []
+        async def send(gid, cid, text, data=None, name=None):
+            sent.append((text, data, name)); return True
+        self.cog._map_send = send
+        self.tell(job['id'], 'completed', 'Banner sweep done, 2 names read.')
+        self.tick()
+        self.assertTrue(any(n == 'banners.json' for _, _, n in sent))
+        out = json.loads([d for _, d, n in sent if n == 'banners.json'][0])
+        self.assertEqual(out['banners'][0][0], 'APX')
+        m = self.cog._map_read(); m['state'] = 'completed'; self.cog._map_save(m)
+        self.assertIsNone(poll('1.18.0'))         # only once
+
+    def test_banner_names_are_read_from_tesseract_words(self):
+        W = lambda t, l, tp=100, w=80, h=20: {'text': t, 'left': l, 'top': tp, 'width': w, 'height': h}
+        got = ron.parse_labels([W('[APX]Alliance', 100), W('Banner', 190), W('Not', 100, 60), W('[nom]', 400, 300, 50),
+                                W('Alliance', 455, 302), W('Farm', 540, 301), W('[HOT]R5ification', 700, 500)])
+        self.assertEqual([(t, k) for t, k, *_ in got], [('APX', 'Banner'), ('nom', 'Farm')])
+        items = []
+        ron.merge_labels(items, [('APX', 'Banner', 600, 960 + ron.MAP_LABEL_LIFT * 1920)], (500, 400), [[.02, 0], [0, -.02]], (1200, 1920))
+        ron.merge_labels(items, [('APX', 'Banner', 650, 960 + ron.MAP_LABEL_LIFT * 1920)], (500, 400), [[.02, 0], [0, -.02]], (1200, 1920))
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0][4], 2)
 
     def test_updated_scanner_leaves_a_stopped_scan_alone(self):
         self.start(monitor=False)

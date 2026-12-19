@@ -41,7 +41,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.17.5'
+__version__ = '1.18.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1006,6 +1006,136 @@ class Scan:
         self.settle()
         return self.frames
 
+    # ---- banner sweep ---------------------------------------------------------------------------
+
+    def banners(self, cells, read):
+        """Sweep every 10-tile cell that holds land at the close zoom where every banner shows its
+        "[TAG]Alliance Banner" label, and hand each view to HotBot, which reads the labels.
+
+        cells: [[row, first, last], ...] runs of 10x10 cells. read(rgb, centre, off) -> HotBot's reply.
+        Nothing here needs a person: the zoom is picked with HotBot's help, the screen-to-tile sum is
+        measured from the game's own coordinates, and every view checks where it really is."""
+        if not self.t.awake_in_game():
+            raise Lost('The game was not open on the tablet')
+        self.here = None
+        self.fast = self.t.touch()
+        self.rgb, self.view = self.look()
+        for _ in range(3):
+            if not self.t.my_city(self.rgb):
+                break
+            self.sleep(3)
+            self.rgb, self.view = self.look()
+        self.report('Zooming in to where the banner names show')
+        for _ in range(12):
+            if not self.t.zoom(False):
+                break
+            self.sleep(random.uniform(.5, .8))
+        self.sleep(1.5)
+        here = self.where_now()
+        if here is None:
+            raise Lost('The map coordinates did not show at the closest zoom' + self.story(),
+                       [('What Ron was looking at', self.rgb)])
+        self.scrolled = True
+        self.off = self.measure()
+        # Zoom out a step at a time while HotBot still reads banner names, then keep the last good step.
+        best, steps = 0, 0
+        for step in range(8):
+            got = self.where_now()
+            if got is None:
+                break
+            n = int((read(self.rgb, got, self.off) or {}).get('labels', 0))
+            self.report(f'Zoom step {step}: {n} names read')
+            if n:
+                best, steps = max(best, n), step
+            elif best:
+                break
+            if not self.t.zoom(True):
+                break
+            self.sleep(1.2)
+            self.off = self.measure()
+        for _ in range(step - steps):
+            self.t.zoom(False)
+            self.sleep(1)
+        if not best:
+            raise Lost('HotBot could not read any banner names at any zoom' + self.story(),
+                       [('What Ron was looking at', self.rgb)])
+        self.off = self.measure()
+        targets = sweep_targets(cells, self.off, self.rgb.shape)
+        self.report(f'Sweeping {len(targets)} views')
+        seen, missed = 0, 0
+        for n, t in enumerate(targets):
+            if time.time() - self.began > MAX_SECONDS:
+                self.report('Out of time, stopping the sweep here')
+                break
+            if self.reach(t) is None:
+                missed += 1
+                if missed > 25 and missed > n // 4:
+                    raise Lost('Ron kept losing his place on the map' + self.story(),
+                               [('What Ron was looking at', self.rgb)])
+                continue
+            reply = read(self.rgb, self.here, self.off) or {}
+            seen += int(reply.get('labels', 0))
+            if n % 10 == 0:
+                self.report(f'View {n + 1} of {len(targets)}, {seen} names read, {reply.get("total", 0)} banners so far')
+        return seen
+
+    def where_now(self):
+        """Look, and read the X:Y the game prints for the middle of the screen."""
+        for _ in range(3):
+            self.rgb, self.view = self.look()
+            got = self.t.where(self.rgb)
+            if got is not None:
+                self.here = got
+                return got
+            self.sleep(.8)
+        return None
+
+    def drag(self, dx, dy):
+        """Move the camera by (dx, dy) screen pixels: the finger drags the map the other way."""
+        h, w = self.rgb.shape[:2]
+        x, y = w * random.uniform(.47, .53), h * random.uniform(.47, .53)
+        self.t.swipe(x, y, x - dx, y - dy, random.randint(380, 520))
+        self.sleep(random.uniform(.7, .9))
+
+    def measure(self):
+        """The 2x2 sum from screen pixels (from the middle) to tiles, measured with a few drags."""
+        h, w = self.rgb.shape[:2]
+        rows, cols = [], []
+        for fx, fy in ((.22, 0), (0, .16), (-.22, 0), (0, -.16), (.16, .12), (-.16, -.12)):
+            a = self.where_now()
+            if a is None:
+                continue
+            before = small(self.rgb)
+            self.drag(w * fx, h * fy)
+            b = self.where_now()
+            if b is None:
+                continue
+            dx, dy, score = shift(before, small(self.rgb), (w * fx / 4, h * fy / 4))
+            moved = (dx * 4, dy * 4) if score > .35 else (w * fx, h * fy)
+            rows.append(moved)
+            cols.append((b[0] - a[0], b[1] - a[1]))
+        if len(rows) < 3:
+            raise Lost('Ron could not measure the map at this zoom' + self.story(), [('What Ron was looking at', self.rgb)])
+        m, *_ = np.linalg.lstsq(np.array(rows, float), np.array(cols, float), rcond=None)
+        return m.T.tolist()                  # tiles = off @ pixels
+
+    def reach(self, t):
+        """Bring tile t to the middle of the screen, near enough that the view covers its square."""
+        inv = np.linalg.inv(np.array(self.off))
+        for _ in range(6):
+            got = self.where_now()
+            if got is None:
+                self.drag(random.uniform(-40, 40), random.uniform(-40, 40))
+                continue
+            gap = np.array(t, float) - np.array(got, float)
+            if np.abs(gap).max() <= 3:
+                return got
+            px = inv @ gap
+            h, w = self.rgb.shape[:2]
+            k = min(1.0, .34 * w / max(1e-6, abs(px[0])), .26 * h / max(1e-6, abs(px[1])))
+            self.drag(px[0] * k, px[1] * k)
+        return self.where_now() if self.here is not None and np.abs(np.array(t) - np.array(self.here)).max() <= 6 else None
+
     def story(self):
         h, w = self.rgb.shape[:2]
         return (f' (screen {w}x{h}, zoom steps {" ".join(self.pinches) or "refused"}, {self.moves} swipes, map/finger {self.gain[0]:.2f} {self.gain[1]:.2f}, '
@@ -1483,6 +1613,39 @@ class Scan:
 
 # ---- pictures -------------------------------------------------------------------------------
 
+USABLE = (.06, .14, .94, .80)     # the part of the screen clear of the game's bars and buttons, as fractions
+
+
+def sweep_targets(cells, off, shape, cell=10):
+    """Tiles to centre on, in rows, so the views between them cover every cell that holds land."""
+    h, w = shape[:2]
+    inv = np.linalg.inv(np.array(off, float))
+    x0, y0, x1, y1 = USABLE
+    cx, cy = (x0 + x1) / 2 * w - w / 2, (y0 + y1) / 2 * h - h / 2      # centre of the usable part, from mid-screen
+    half_w, half_h = (x1 - x0) / 2 * w, (y1 - y0) / 2 * h
+    # The biggest square of tiles that fits inside the usable part of the screen.
+    r = min(min(half_w / max(1e-6, abs(p[0])), half_h / max(1e-6, abs(p[1])))
+            for p in (inv @ np.array(v) for v in ((1, 1), (1, -1), (-1, 1), (-1, -1))))
+    shift_ = np.array(off, float) @ np.array([cx, cy])          # tile offset of the usable centre
+    step = max(6.0, 1.8 * r)
+    have = set()
+    for row, a, b in cells:
+        for c in range(a, b + 1):
+            have.add((c, row))
+    out = []
+    ny = int(MAP_SIZE // step) + 1
+    for j in range(ny):
+        y = step / 2 + j * step
+        xs = [step / 2 + i * step for i in range(int(MAP_SIZE // step) + 1)]
+        if j % 2:
+            xs.reverse()
+        for x in xs:
+            lo_x, hi_x, lo_y, hi_y = int((x - r) // cell), int((x + r) // cell), int((y - r) // cell), int((y + r) // cell)
+            if any((i, k) in have for i in range(lo_x, hi_x + 1) for k in range(lo_y, hi_y + 1)):
+                out.append((int(round(x - shift_[0])), int(round(y - shift_[1]))))
+    return out
+
+
 def jpeg(img):
     for scale in (1, .85, .7, .55, .4):
         part = img if scale == 1 else img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
@@ -1630,6 +1793,18 @@ class HotBot:
                             raise
                         time.sleep(wait)
 
+    def read(self, ident, rgb, at, off):
+        """Hand one close-up view to HotBot, which reads the banner names on it."""
+        q = urllib.parse.urlencode({'id': ident, 'x': at[0], 'y': at[1], 'off': json.dumps(off)})
+        for wait in (3, 10, None):
+            try:
+                return self.call('/ron/map/read?' + q, jpeg(Image.fromarray(np.ascontiguousarray(rgb))), 'image/jpeg', timeout=90)
+            except (OSError, ValueError) as e:
+                say('view not read:', e)
+                if wait is None:
+                    return {}
+                time.sleep(wait)
+
     def picture(self, ident, name, caption, data):
         q = urllib.parse.urlencode({'id': ident, 'name': name, 'caption': caption})
         for wait in (5, 15, 45, 90, None):
@@ -1683,7 +1858,7 @@ def show(hot, ident, e):
             say('could not show the screen:', bad)
 
 
-def do_job(hot, ident, tablet=None, sleep=time.sleep, route=None):
+def do_job(hot, ident, tablet=None, sleep=time.sleep, route=None, cells=None):
     folder = Path(os.environ.get('STATE_DIRECTORY', str(STATE))) / 'frames'
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
@@ -1717,6 +1892,10 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep, route=None):
             scan.started = lambda rgb: seen.append(('Starting view', rgb))
             scan.shown = lambda rgb: hot.live(ident, rgb, next(looks))
             try:
+                if cells:
+                    read = lambda rgb, at, off: hot.read(ident, rgb, at, off)
+                    frames = scan.banners(cells, read)
+                    break
                 frames = scan.nodes(route) if route else scan.run()
                 break
             except Lost as e:
@@ -1728,28 +1907,31 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep, route=None):
                 for old in folder.glob('*.jpg'):
                     old.unlink()
                 report(f'Starting over: {e}')
-        took = int(time.time() - scan.began)
-        if scan.mini:
-            x0, y0 = min(f['x'] for f in frames), min(f['y'] for f in frames)
-            h, w = scan.rgb.shape[:2]
-            left, top = crop_box(w, h)[:2]       # a frame starts at the crop's corner, the tile is mid-screen
-            fit = scan.grid[1] - np.array([[0, 0, x0 - w / 2 + left], [0, 0, y0 - h / 2 + top]])
-            report(f'Map joined: {scan.fit}, mini-map read {scan.reads[1]} of {sum(scan.reads)} times')
-            where = []
-            for n, (r, c, img) in enumerate(tiles(frames)):
-                if n < 60:
-                    hot.live(ident, np.asarray(img), 40 + n)
-                    where.append(f'{40 + n}=r{r}c{c}')
-            report('Joined map: ' + ' '.join(where))
-            report('Tile to pixel ' + ' '.join(f'{v:.4f}' for v in fit.ravel()))
-        report(f'Packing {len(frames)} screenshots into a ZIP')
-        hot.send_zip(ident, pack(frames, seen, bundle))
-        note = f'{len(frames)} screenshots in {took // 60} min {took % 60} s.'
-        if not scan.zoomed:
-            note += ' The tablet refused the zoom, so it was scanned at the zoom it was on.'
-        if scan.full():
-            note += ' It hit the size limit before the end, so part of the map is missing.'
-        end = 'completed', note
+        if cells:
+            end = 'completed', f'Banner sweep done, {frames} names read.'
+        else:
+            took = int(time.time() - scan.began)
+            if scan.mini:
+                x0, y0 = min(f['x'] for f in frames), min(f['y'] for f in frames)
+                h, w = scan.rgb.shape[:2]
+                left, top = crop_box(w, h)[:2]       # a frame starts at the crop's corner, the tile is mid-screen
+                fit = scan.grid[1] - np.array([[0, 0, x0 - w / 2 + left], [0, 0, y0 - h / 2 + top]])
+                report(f'Map joined: {scan.fit}, mini-map read {scan.reads[1]} of {sum(scan.reads)} times')
+                where = []
+                for n, (r, c, img) in enumerate(tiles(frames)):
+                    if n < 60:
+                        hot.live(ident, np.asarray(img), 40 + n)
+                        where.append(f'{40 + n}=r{r}c{c}')
+                report('Joined map: ' + ' '.join(where))
+                report('Tile to pixel ' + ' '.join(f'{v:.4f}' for v in fit.ravel()))
+            report(f'Packing {len(frames)} screenshots into a ZIP')
+            hot.send_zip(ident, pack(frames, seen, bundle))
+            note = f'{len(frames)} screenshots in {took // 60} min {took % 60} s.'
+            if not scan.zoomed:
+                note += ' The tablet refused the zoom, so it was scanned at the zoom it was on.'
+            if scan.full():
+                note += ' It hit the size limit before the end, so part of the map is missing.'
+            end = 'completed', note
     except Stopped:
         end = 'failed', 'Stopped'
     except (Lost, TabletError) as e:
@@ -1821,7 +2003,7 @@ def main():
                 checked = time.time()
                 update()
             if job:
-                do_job(hot, job['id'], route=job.get('route'))
+                do_job(hot, job['id'], route=job.get('route'), cells=job.get('cells'))
                 checked = 0.0   # a fix may be waiting on GitHub
         except (OSError, ValueError) as e:
             if str(e) != fault:
