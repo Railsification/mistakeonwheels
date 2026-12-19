@@ -13,7 +13,13 @@ a tablet or adb that stops answering.
 
 It swipes and pinches. The one button it presses is the game's own My City arrow, to get back to Ron's
 state when the map is somewhere else. The pictures stay on the Pi until the end, then go to
-HotBot as one ZIP. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
+HotBot as one ZIP.
+
+1.19.0: between scans it also watches the tablet for Ron (the rescue watchdog). Every few minutes, at
+a random time, it looks once. If the screen is asleep it wakes it; if the game is not in front it opens
+it. If the game is open but has not shown the World Map for a long stretch it presses Back, then later
+Back again, then closes and reopens the game, and tells HotBot (which posts in Ron's Discord channel).
+Ron's own monitor then takes the tablet from the World Map as usual. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
 that is the only way this tablet accepts two fingers, and because it is many times faster.
 """
 import base64
@@ -41,7 +47,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.18.0'
+__version__ = '1.19.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1768,6 +1774,12 @@ class HotBot:
                     return {}
                 time.sleep(wait)
 
+    def rescue(self, stage, detail):
+        """Tell HotBot what the rescue watchdog did; HotBot posts it in Ron's channel."""
+        if not self.key:
+            self.job()
+        return self.call('/ron/rescue', json.dumps({'stage': stage, 'detail': detail}).encode(), timeout=30)
+
     def live(self, ident, rgb, n=0):
         """What the tablet shows right now. HotBot keeps only the newest; missing one does not matter."""
         try:
@@ -1989,8 +2001,89 @@ def check():
     return (dx, dy) == (-20, 30) and score > .99
 
 
+# ---- rescue watchdog: get Ron's tablet home from anything ------------------------------
+
+class Rescue:
+    """Looks at the tablet now and then between scans and gets the game back to the World Map.
+
+    Never touches the game while it shows the map. Steps get firmer the longer it stays away:
+    wake / open the game at once, Back after a while, Back again, then close and reopen the game.
+    Reopening happens at most once every two hours. Every firm step is reported to HotBot.
+    """
+    BACK_AT, BACK_AGAIN_AT, RESTART_AT = 3, 5, 7
+    RESTART_GAP = 2 * 60 * 60
+
+    def __init__(self, hot, make_tablet=None, clock=time.time):
+        self.hot, self.make_tablet, self.clock = hot, make_tablet or Tablet, clock
+        self.away, self.next_look, self.restarted, self.told = 0, clock() + random.uniform(60, 180), float('-inf'), ''
+
+    def due(self):
+        return self.clock() >= self.next_look
+
+    def tell(self, stage, detail):
+        say('rescue:', stage, '-', detail)
+        if stage == self.told and stage != 'home':
+            return
+        self.told = stage
+        try:
+            self.hot.rescue(stage, detail)
+        except (OSError, ValueError) as e:
+            say('rescue report not delivered:', e)
+
+    def look(self):
+        """One look and at most one action. Returns what it did."""
+        self.next_look = self.clock() + random.uniform(180, 360)
+        tablet = self.make_tablet()
+        try:
+            tablet.connect()
+            asleep = re.search(r'Asleep|Dozing|state=OFF',
+                               tablet.ask('dumpsys power | grep -E "mWakefulness=|Display Power: state="'))
+            if asleep:
+                tablet.ask('input keyevent 224; sleep 1; wm dismiss-keyguard')
+                self.away += 1
+                return 'woke'
+            front = tablet.ask('dumpsys activity activities | grep -E "ResumedActivity"; '
+                               'dumpsys window | grep -E "mCurrentFocus|mFocusedApp"')
+            seen = re.findall(r'[ {]([a-z][\w]*(?:\.[\w]+)+)/', front)
+            if seen and GAME not in seen:
+                tablet.ask('wm dismiss-keyguard; monkey -p ' + GAME + ' -c android.intent.category.LAUNCHER 1')
+                self.away += 1
+                self.tell('opened', 'The game was not on the tablet screen (' + ', '.join(dict.fromkeys(seen))[:80]
+                          + '), so Ron opened it.')
+                return 'opened'
+            rgb = tablet.screen()
+            if tablet.digits.coordinates(rgb) is not None or tablet.abroad(rgb):
+                if self.away >= self.BACK_AT:
+                    self.tell('home', 'The tablet is back on the World Map.')
+                self.away, self.told = 0, ''
+                return 'home'
+            self.away += 1
+            if self.away in (self.BACK_AT, self.BACK_AGAIN_AT):
+                time.sleep(random.uniform(.4, 1.6))
+                tablet.ask('input keyevent 4')
+                self.tell('back', 'The tablet has not shown the World Map for a while, so Ron pressed Back.')
+                return 'back'
+            if self.away >= self.RESTART_AT and self.clock() - self.restarted > self.RESTART_GAP:
+                self.restarted = self.clock()
+                tablet.ask('am force-stop ' + GAME + '; sleep ' + str(round(random.uniform(2, 4), 1))
+                           + '; monkey -p ' + GAME + ' -c android.intent.category.LAUNCHER 1')
+                self.away = 0
+                self.tell('restarted', 'Ron could not get back to the World Map, so it closed and reopened the game.')
+                return 'restarted'
+            if self.away >= self.RESTART_AT:
+                self.tell('stuck', 'Ron still cannot get the tablet to the World Map, even after reopening the game.')
+                return 'stuck'
+            return 'waiting'
+        except TabletError as e:
+            say('rescue look:', e)
+            return 'no tablet'
+        finally:
+            tablet.close()
+
+
 def main():
     hot, checked, fault = HotBot(), 0.0, ''
+    rescue = Rescue(hot)
     say('ron-map-scan', __version__)
     while True:
         if time.time() - checked > 1800:
@@ -2005,6 +2098,12 @@ def main():
             if job:
                 do_job(hot, job['id'], route=job.get('route'), cells=job.get('cells'))
                 checked = 0.0   # a fix may be waiting on GitHub
+                rescue.next_look = time.time() + random.uniform(120, 240)
+            elif rescue.due():
+                try:
+                    rescue.look()
+                except Exception as e:      # the watchdog must never take the scanner down
+                    say('rescue failed:', repr(e))
         except (OSError, ValueError) as e:
             if str(e) != fault:
                 fault = str(e)

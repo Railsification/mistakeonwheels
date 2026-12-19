@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.12.1'
+__version__ = '1.13.0'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,8 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.13.0: POST /ron/rescue. The Pi's rescue watchdog (map scanner 1.19.0) reports when it woke the tablet,
+opened the game, pressed Back or reopened the game to get Ron home; each is posted in Ron's channels.
 v1.12.1: Ron types "Ron: Help All is now ON/OFF" in Alliance Chat whenever the Pi reports that
 Help All actually switched (from Discord, WoS chat or the dashboard), so the alliance can see it.
 v1.12.0: `!ron map banners` sweeps every bit of land at the close zoom where each banner shows its
@@ -217,6 +219,13 @@ MAP_ZIP_KEEP = timedelta(days=3)
 MAP_ATTACH_MAX = 9 * 1024 * 1024          # Discord's limit for a normal server is 10 MB
 JOBS = {'calendar', 'mail', 'task_list', 'chat', 'help', 'notice', 'personal', 'chat_send'}
 # Jobs that carry their own payload and are never offered as a plain /ron check.
+RESCUE_STAGES = {
+ 'opened': 'The game was not on screen, so Ron opened it.',
+ 'back': 'The tablet left the World Map, so Ron pressed Back.',
+ 'restarted': 'Ron closed and reopened the game to get back to the World Map.',
+ 'stuck': 'Ron cannot get the tablet back to the World Map.',
+ 'home': 'The tablet is back on the World Map.',
+}
 CONTROL_JOBS = {'help_control', 'monitor_control'}
 ALL_JOBS = JOBS | CONTROL_JOBS
 HELPALL_ARM_MAX_MINUTES = 24 * 60
@@ -501,6 +510,10 @@ def alert_text(title, data):
    return None
   currency = discord.utils.escape_mentions(str(data['currency'])[:80])
   return f'**WoS · {safe}**\nSpend remaining **{currency}** before <t:{int(expire.timestamp())}:F>. This is a confirmed final-spending reminder near closing time.'
+ if data.get('notice_type') == 'rescue':
+  value=' '.join(str(data.get('text') or '').split())
+  if not value:return None
+  return '**Ron rescue**\n'+discord.utils.escape_mentions(value[:300])
  if data.get('notice_type') == 'chat_mirror':
   value=str(data.get('text') or '').strip()
   if not value:return None
@@ -768,6 +781,7 @@ class RonBurgundyCog(commands.Cog):
    web.get('/ron/control', self.control),
    web.post('/ron/sync', self.sync),
    web.post('/ron/research', self.research),
+   web.post('/ron/rescue', self.rescue),
    web.get('/ron/map/next', self.map_next),
    web.post('/ron/map/status', self.map_status),
    web.post('/ron/map/image', self.map_image),
@@ -2490,6 +2504,30 @@ class RonBurgundyCog(commands.Cog):
    save_global_json(MAP_BANNER_DATA, b)
    total = sum(1 for it in b['items'] if it[1] == 'Banner')
   return web.json_response({'labels': n, 'total': total})
+
+ async def rescue(self, request):
+  """The Pi's rescue watchdog says what it did to get the tablet back home."""
+  self._auth(request)
+  try:
+   d = await request.json()
+  except (ValueError, TypeError):
+   raise web.HTTPBadRequest()
+  stage = d.get('stage') if isinstance(d, dict) else None
+  if stage not in RESCUE_STAGES:
+   raise web.HTTPBadRequest(text='Invalid stage')
+  text = ' '.join(str(d.get('detail') or '').split())[:300] or RESCUE_STAGES[stage]
+  info(f'Ron rescue: {stage} - {text}')
+  async with self._lock:
+   for gid in self._guild_ids():
+    b = self._read(gid)
+    ident = 'rescue_' + secrets.token_hex(8)
+    for cid in dict.fromkeys(self.bot.settings.feature_channels(gid, 'ron')):
+     b['deliveries'][ident + ':' + str(cid)] = {
+      'id': ident, 'channel_id': int(cid), 'title': 'Ron rescue',
+      'data': {'notice_type': 'rescue', 'text': text}, 'state': 'queued'}
+    self._save(b, gid)
+  await self._deliver_pending()
+  return web.json_response({'ok': True})
 
  async def map_status(self, request):
   self._auth(request)

@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.5.7'
+__version__ = '1.5.8'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -529,6 +529,25 @@ class RonCogTests(unittest.TestCase):
         self.sync({'id': 'caps_0000000021', 'kind': 'capabilities',
                    'data': {'chat_send_calibrated': False, 'healer_enabled': True}})
         self.assertEqual(self.jobs('chat_send'), [])
+
+    def test_rescue_report_posts_to_ron_channels(self):
+        resp = run(self.cog.rescue(FakeRequest({'stage': 'restarted', 'detail': 'Reopened the game @everyone'})))
+        self.assertEqual(body(resp), {'ok': True})
+        for gid in (111, 222):
+            sent = [d for d in self.cog._read(gid)['deliveries'].values() if d['data'].get('notice_type') == 'rescue']
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]['channel_id'], gid * 10)
+        text = ron.alert_text('Ron rescue', {'notice_type': 'rescue', 'text': 'Reopened the game @everyone'})
+        self.assertIn('Ron rescue', text)
+        self.assertNotIn('@everyone', text)
+
+    def test_rescue_rejects_bad_stage_and_bad_key(self):
+        with self.assertRaises(ron.web.HTTPBadRequest):
+            run(self.cog.rescue(FakeRequest({'stage': 'nonsense'})))
+        bad = FakeRequest({'stage': 'back'})
+        bad.headers = {'Authorization': 'Bearer wrong'}
+        with self.assertRaises(ron.web.HTTPUnauthorized):
+            run(self.cog.rescue(bad))
 
     # ---- prefix commands ---------------------------------------------------------------
     def test_prefix_commands_require_manage_server(self):

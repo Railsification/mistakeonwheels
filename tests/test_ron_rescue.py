@@ -1,0 +1,156 @@
+# tests/test_ron_rescue.py
+"""Rescue watchdog in tools/ron_map/ron_map_scan.py, against a scripted fake tablet.
+
+Simulated only: it does not prove behaviour on the real game or tablet.
+"""
+__version__ = '1.0.0'
+
+import importlib.util
+import unittest
+from pathlib import Path
+
+try:
+    import numpy as np  # noqa: F401
+    import PIL  # noqa: F401
+except ImportError:
+    raise unittest.SkipTest('numpy and Pillow are needed')
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('ron_map_scan_rescue', ROOT / 'tools/ron_map/ron_map_scan.py')
+scan = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(scan)
+scan.time.sleep = lambda s: None
+
+
+class FakeDigits:
+    def __init__(self, tablet):
+        self.tablet = tablet
+
+    def coordinates(self, rgb):
+        return (500, 500) if self.tablet.on_map else None
+
+
+class Tab:
+    def __init__(self, world):
+        self.w = world
+        self.digits = FakeDigits(world)
+
+    def connect(self):
+        if self.w.gone:
+            raise scan.TabletError('No tablet is connected to the Pi')
+
+    def ask(self, command):
+        self.w.commands.append(command)
+        if 'dumpsys power' in command:
+            return 'mWakefulness=Asleep' if self.w.asleep else 'mWakefulness=Awake'
+        if 'dumpsys activity' in command:
+            return ' ResumedActivity: ActivityRecord{1 u0 ' + self.w.front + '/.Main t1}'
+        return ''
+
+    def screen(self):
+        return np.zeros((10, 10, 3), np.uint8)
+
+    def abroad(self, rgb):
+        return False
+
+    def close(self):
+        self.w.closed += 1
+
+
+class World:
+    def __init__(self):
+        self.asleep, self.front, self.on_map, self.gone = False, scan.GAME, True, False
+        self.commands, self.closed = [], 0
+
+
+class Hot:
+    def __init__(self):
+        self.told = []
+
+    def rescue(self, stage, detail):
+        self.told.append(stage)
+        return {'ok': True}
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class RescueTests(unittest.TestCase):
+    def setUp(self):
+        self.world, self.hot, self.clock = World(), Hot(), Clock()
+        self.r = scan.Rescue(self.hot, lambda: Tab(self.world), self.clock)
+
+    def look(self):
+        self.clock.t += 400
+        return self.r.look()
+
+    def test_never_touches_the_map(self):
+        for _ in range(20):
+            self.assertEqual(self.look(), 'home')
+        self.assertFalse(any('keyevent 4' in c or 'force-stop' in c or 'monkey' in c for c in self.world.commands))
+        self.assertEqual(self.hot.told, [])
+
+    def test_wakes_a_sleeping_tablet(self):
+        self.world.asleep = True
+        self.assertEqual(self.look(), 'woke')
+        self.assertTrue(any('keyevent 224' in c for c in self.world.commands))
+
+    def test_opens_the_game_when_something_else_is_in_front(self):
+        self.world.front = 'com.sec.android.app.launcher'
+        self.assertEqual(self.look(), 'opened')
+        self.assertTrue(any('monkey -p ' + scan.GAME in c for c in self.world.commands))
+        self.assertEqual(self.hot.told, ['opened'])
+
+    def test_steps_up_back_back_then_restart_then_stuck(self):
+        self.world.on_map = False
+        done = [self.look() for _ in range(7)]
+        self.assertEqual(done, ['waiting', 'waiting', 'back', 'waiting', 'back', 'waiting', 'restarted'])
+        self.assertTrue(any('force-stop ' + scan.GAME in c for c in self.world.commands))
+        # Within two hours of a restart it does not restart again; it reports stuck once.
+        done = [self.look() for _ in range(9)]
+        self.assertEqual(done.count('restarted'), 0)
+        self.assertEqual(self.hot.told.count('stuck'), 1)
+        self.assertEqual(self.hot.told[:2], ['back', 'restarted'])
+        # Two hours on it may reopen the game again.
+        self.clock.t += 2 * 60 * 60
+        self.assertEqual(self.look(), 'restarted')
+
+    def test_reports_home_and_resets(self):
+        self.world.on_map = False
+        for _ in range(3):
+            self.look()
+        self.world.on_map = True
+        self.assertEqual(self.look(), 'home')
+        self.assertEqual(self.hot.told, ['back', 'home'])
+        self.world.on_map = False
+        self.assertEqual(self.look(), 'waiting')
+
+    def test_no_tablet_is_not_a_crash(self):
+        self.world.gone = True
+        self.assertEqual(self.look(), 'no tablet')
+        self.assertEqual(self.world.closed, 1)
+
+    def test_report_failure_does_not_stop_the_rescue(self):
+        def broken(stage, detail):
+            raise OSError('offline')
+        self.hot.rescue = broken
+        self.world.front = 'com.sec.android.app.launcher'
+        self.assertEqual(self.look(), 'opened')
+
+    def test_looks_are_spread_at_random(self):
+        gaps = set()
+        for _ in range(5):
+            before = self.clock.t + 400
+            self.look()
+            gaps.add(round(self.r.next_look - before))
+        self.assertTrue(all(180 <= g <= 360 for g in gaps))
+        self.assertGreater(len(gaps), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
