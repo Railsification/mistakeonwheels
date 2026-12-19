@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.13.2'
+__version__ = '1.13.3'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,8 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.13.3: the rescue picture and the banner sweep reads were refused as too large (413) by the 96 KB
+request limit; both now stream the picture in like the map pictures do.
 v1.13.2: POST /ron/rescue/image posts what the tablet shows in Ron's channels (at most one every 5 minutes).
 v1.13.1: rescue 'look' reports are only logged, never posted. A failed automatic banner sweep is no longer
 retried each time a newer scanner arrives (it kept Ron's monitor paused for hours).
@@ -2481,6 +2483,15 @@ class RonBurgundyCog(commands.Cog):
   except (OSError, ValueError):
    return [[r, 0, 119] for r in range(120)]
 
+ async def _read_big(self, request, limit):
+  """Read a picture body past the 96 KB request limit, the way map_image does."""
+  data = bytearray()
+  async for chunk in request.content.iter_chunked(65536):
+   data += chunk
+   if len(data) > limit:
+    raise web.HTTPBadRequest(text='Picture too large')
+  return bytes(data)
+
  async def map_read(self, request):
   """One close-up view from the banner sweep: read the names on it and add them to the list."""
   self._auth(request)
@@ -2491,8 +2502,8 @@ class RonBurgundyCog(commands.Cog):
    off = [[float(off[0][0]), float(off[0][1])], [float(off[1][0]), float(off[1][1])]]
   except (TypeError, ValueError, IndexError, KeyError):
    raise web.HTTPBadRequest(text='Bad view')
-  data = await request.read()
-  if not data or len(data) > 12_000_000:
+  data = await self._read_big(request, 12_000_000)
+  if not data:
    raise web.HTTPBadRequest(text='Bad picture')
   async with self._lock:
    m = self._map_read()
@@ -2541,8 +2552,8 @@ class RonBurgundyCog(commands.Cog):
  async def rescue_image(self, request):
   """A picture of the screen the rescue watchdog could not get past."""
   self._auth(request)
-  data = await request.read()
-  if not data or len(data) > MAP_IMAGE_MAX or not data.startswith(b'\xff\xd8'):
+  data = await self._read_big(request, MAP_IMAGE_MAX)
+  if not data.startswith(b'\xff\xd8'):
    raise web.HTTPBadRequest(text='Invalid picture')
   now = datetime.now(timezone.utc)
   if self._rescue_picture_at and now - self._rescue_picture_at < timedelta(minutes=5):

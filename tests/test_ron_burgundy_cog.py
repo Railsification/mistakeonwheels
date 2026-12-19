@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.5.10'
+__version__ = '1.5.11'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -561,15 +561,18 @@ class RonCogTests(unittest.TestCase):
                 super().__init__()
                 self.data = data
 
-            async def read(self):
-                return self.data
+                self.content = self
+
+            async def iter_chunked(self, n):
+                for i in range(0, len(self.data), n):
+                    yield self.data[i:i + n]
         sent = []
 
         async def fake_send(gid, cid, text, data=None, name=None):
             sent.append((gid, cid, name))
             return True
         self.cog._map_send = fake_send
-        self.assertEqual(body(run(self.cog.rescue_image(Pic(b'\xff\xd8jpegdata')))), {'ok': True})
+        self.assertEqual(body(run(self.cog.rescue_image(Pic(b'\xff\xd8' + b'x' * 300_000)))), {'ok': True})
         self.assertEqual(sorted(sent), [(111, 1110, 'ron-tablet.jpg'), (222, 2220, 'ron-tablet.jpg')])
         self.assertTrue(body(run(self.cog.rescue_image(Pic(b'\xff\xd8again'))))['skipped'])
         self.assertEqual(len(sent), 2)
@@ -986,9 +989,9 @@ class MapScanTests(RonCogTests):
         found = [('APX', 'Banner', 600, 960), ('nom', 'Farm', 300, 500)]
         with mock.patch.object(ron, 'read_view', return_value=(found, (1200, 1920))):
             r = FakeRequest(query={'id': job['id'], 'x': '500', 'y': '400', 'off': '[[0.02,0.01],[-0.01,0.02]]'})
-            async def read():
-                return b'jpeg'
-            r.read = read
+            async def chunks(n):
+                yield b'jpeg'
+            r.content = types.SimpleNamespace(iter_chunked=chunks)
             got = body(run(self.cog.map_read(r)))
         self.assertEqual(got['labels'], 2)
         self.assertEqual(got['total'], 1)
