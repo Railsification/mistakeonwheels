@@ -33,7 +33,10 @@ close it; otherwise (the city, or any undimmed screen) it taps the World button,
 It never presses Back on an undimmed screen.
 1.21.0: the "Quit game?" box ignores Back, so the rescue now spots it (orange Cancel, blue Confirm) and taps
 Cancel. One look also carries on step by step (Cancel, then World, then check) instead of waiting minutes
-between steps. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
+between steps.
+1.22.0: the World button is tapped only when the city screen is recognised (its bottom bar and the World
+icon). On the chat screen that spot is Send, so chat is now recognised (dark title bar, light text box,
+grey Send) and closed with its own back arrow. Any other screen gets Back. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
 that is the only way this tablet accepts two fingers, and because it is many times faster.
 """
 import base64
@@ -61,7 +64,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.21.0'
+__version__ = '1.22.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -2051,6 +2054,25 @@ def tap_in(tablet, rgb, box):
     tablet.ask(f'input tap {x} {y}')
 
 
+CHAT_BACK = ((.05, .13), (.018, .038))       # the arrow at the top left of the chat screen
+
+
+def chat_screen(rgb):
+    """The chat screen: dark navy title bar, light text box and grey Send button at the bottom."""
+    navy = share(rgb, ((.3, .6), (.01, .05)), lambda r, g, b: (r < 40) & (b > 70) & (b < 140) & (g < 90))
+    box = share(rgb, ((.1, .5), (.945, .97)), lambda r, g, b: (b > 215) & (r > 160))
+    send = share(rgb, ((.72, .86), (.945, .97)),
+                 lambda r, g, b: (abs(r - b) < 30) & (r > 95) & (r < 170))
+    return navy > .5 and box > .4 and send > .4
+
+
+def city_screen(rgb):
+    """The city: blue bottom bar with the yellow World map icon at the right."""
+    icon = share(rgb, ((.80, .93), (.88, .94)), lambda r, g, b: (r > 200) & (g > 160) & (b < 110))
+    bar = share(rgb, ((.05, .95), (.925, .99)), lambda r, g, b: (b > 170) & (r < 150) & (g > 120))
+    return icon > .01 and bar > .1 and not dimmed(rgb)
+
+
 def dimmed(rgb):
     """A popup or the Quit game? box darkens the whole game behind it (about 60 against about 160)."""
     top = rgb[: rgb.shape[0] * 35 // 100]
@@ -2127,19 +2149,23 @@ class Rescue:
             if quit_box(rgb):
                 tap_in(tablet, rgb, CANCEL_BUTTON)
                 done.append('cancel')
-            elif dimmed(rgb):
-                tablet.ask('input keyevent 4')
-                done.append('back')
-            else:
+            elif chat_screen(rgb):
+                tap_in(tablet, rgb, CHAT_BACK)
+                done.append('chat')
+            elif city_screen(rgb):
                 tap_in(tablet, rgb, WORLD_BUTTON)
                 done.append('world')
+            else:
+                tablet.ask('input keyevent 4')
+                done.append('back')
             time.sleep(random.uniform(2.2, 3.8))
             rgb = tablet.screen()
             if tablet.digits.coordinates(rgb) is not None or tablet.abroad(rgb):
                 self.away, self.told = 0, ''
                 self.tell('home', 'Ron got the tablet back to the World Map (' + ', then '.join(done) + ').')
                 return 'home'
-        words = {'cancel': 'tapped Cancel on the Quit game? box', 'back': 'pressed Back to close a box',
+        words = {'cancel': 'tapped Cancel on the Quit game? box', 'back': 'pressed Back',
+                 'chat': 'closed the chat screen',
                  'world': 'tapped the World button'}
         self.tell(done[-1], 'The tablet was not on the World Map, so Ron ' + ', then '.join(words[d] for d in done) + '.')
         return done[-1]

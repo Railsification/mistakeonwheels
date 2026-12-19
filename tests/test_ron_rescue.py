@@ -3,7 +3,7 @@
 
 Simulated only: it does not prove behaviour on the real game or tablet.
 """
-__version__ = '1.4.0'
+__version__ = '1.5.0'
 
 import importlib.util
 import unittest
@@ -19,7 +19,7 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 SHOTS = {name: np.asarray(Image.open(ROOT / 'tests/fixtures' / f'rescue_{file}.jpg').convert('RGB'))
-         for name, file in (('quit', 'quit_box'), ('city', 'city'))}
+         for name, file in (('quit', 'quit_box'), ('city', 'city'), ('chat', 'chat'))}
 spec = importlib.util.spec_from_file_location('ron_map_scan_rescue', ROOT / 'tools/ron_map/ron_map_scan.py')
 scan = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scan)
@@ -45,7 +45,9 @@ class Tab:
 
     def ask(self, command):
         self.w.commands.append(command)
-        if command.startswith('input tap') and self.w.screen_name == 'quit':
+        if command.startswith('input tap') and self.w.screen_name == 'chat':
+            self.w.screen_name = 'city'
+        elif command.startswith('input tap') and self.w.screen_name == 'quit':
             self.w.screen_name = 'city'
         elif command.startswith('input tap') and self.w.screen_name == 'city' and self.w.world_works:
             self.w.screen_name, self.w.on_map = None, True
@@ -129,6 +131,22 @@ class RescueTests(unittest.TestCase):
         self.assertFalse(scan.quit_box(SHOTS['city']))
         self.assertFalse(scan.dimmed(SHOTS['city']))
         self.assertTrue(scan.dimmed(SHOTS['quit']))
+        self.assertTrue(scan.city_screen(SHOTS['city']))
+        self.assertTrue(scan.chat_screen(SHOTS['chat']))
+        for other in ('quit', 'chat'):
+            self.assertFalse(scan.city_screen(SHOTS[other]))
+        for other in ('quit', 'city'):
+            self.assertFalse(scan.chat_screen(SHOTS[other]))
+
+    def test_chat_gets_closed_then_world_then_home(self):
+        self.world.on_map, self.world.screen_name, self.world.world_works = False, 'chat', True
+        self.assertEqual([self.look(), self.look()], ['waiting', 'home'])
+        taps = [c for c in self.world.commands if c.startswith('input tap')]
+        h, w = SHOTS['chat'].shape[:2]
+        x, y = map(int, taps[0].split()[2:])
+        self.assertTrue(.05 * w - 3 <= x <= .13 * w and .018 * h - 3 <= y <= .038 * h)   # chat's back arrow
+        self.assertEqual(len(taps), 2)
+        self.assertFalse(any('keyevent 4' in c for c in self.world.commands))
 
     def test_quit_box_gets_cancel_then_world_then_home(self):
         self.world.on_map, self.world.screen_name, self.world.world_works = False, 'quit', True
@@ -144,7 +162,7 @@ class RescueTests(unittest.TestCase):
         self.assertEqual(self.hot.told, ['home'])
 
     def test_city_that_will_not_leave_gets_restart_then_stuck(self):
-        self.world.on_map = False
+        self.world.on_map, self.world.screen_name = False, 'city'
         done = [self.look() for _ in range(7)]
         self.assertEqual(done, ['waiting', 'world', 'world', 'world', 'world', 'world', 'restarted'])
         taps = [c for c in self.world.commands if c.startswith('input tap')]
@@ -156,6 +174,11 @@ class RescueTests(unittest.TestCase):
         self.assertEqual(self.hot.told.count('stuck'), 1)
         self.clock.t += 2 * 60 * 60
         self.assertEqual(self.look(), 'restarted')
+
+    def test_unknown_bright_screen_gets_back_not_a_tap(self):
+        self.world.on_map = False
+        self.assertEqual([self.look(), self.look()], ['waiting', 'back'])
+        self.assertFalse(any(c.startswith('input tap') for c in self.world.commands))
 
     def test_dimmed_box_gets_back(self):
         self.world.on_map, self.world.bright = False, False
@@ -178,7 +201,7 @@ class RescueTests(unittest.TestCase):
             self.look()
         self.world.on_map = True
         self.assertEqual(self.look(), 'home')
-        self.assertEqual(self.hot.told, ['world', 'home'])
+        self.assertEqual(self.hot.told, ['back', 'home'])
         self.world.on_map = False
         self.assertEqual(self.look(), 'waiting')
 
