@@ -3,7 +3,7 @@
 
 Simulated only: it does not prove behaviour on the real game or tablet.
 """
-__version__ = '1.1.0'
+__version__ = '1.2.0'
 
 import importlib.util
 import unittest
@@ -65,7 +65,11 @@ class World:
 
 class Hot:
     def __init__(self):
-        self.told, self.looks = [], []
+        self.told, self.looks, self.pictures = [], [], []
+
+    def rescue_picture(self, data):
+        self.pictures.append(data)
+        return {'ok': True}
 
     def rescue(self, stage, detail):
         if stage == 'look':
@@ -122,6 +126,14 @@ class RescueTests(unittest.TestCase):
         # Two hours on it may reopen the game again.
         self.clock.t += 2 * 60 * 60
         self.assertEqual(self.look(), 'restarted')
+
+    def test_sends_pictures_of_the_stuck_screen(self):
+        self.world.on_map = False
+        for _ in range(9):
+            self.look()
+        # Back, Back again, and one "stuck" (the restart look itself takes none).
+        self.assertGreaterEqual(len(self.hot.pictures), 2)
+        self.assertTrue(all(p.startswith(b'\xff\xd8') for p in self.hot.pictures))
 
     def test_reports_home_and_resets(self):
         self.world.on_map = False

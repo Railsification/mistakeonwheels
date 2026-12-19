@@ -24,7 +24,9 @@ Ron's own monitor then takes the tablet from the World Map as usual.
 most needs it) and counts a lost scan as time away from the map, so Back and reopening come sooner.
 1.19.2: two scans in a row that cannot move the map at all mean the game is frozen or covered, even if the
 map coordinates still show underneath, so the watchdog reopens the game (still at most once every two hours).
-Every look is also logged to HotBot (not posted) so a failed rescue can be seen from Railway. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
+Every look is also logged to HotBot (not posted) so a failed rescue can be seen from Railway.
+1.19.3: each Back press and each "stuck" report also sends HotBot a picture of what the tablet shows, which
+HotBot posts in Ron's channel, so the screen Ron cannot get past can be seen. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
 that is the only way this tablet accepts two fingers, and because it is many times faster.
 """
 import base64
@@ -52,7 +54,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.19.2'
+__version__ = '1.19.3'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1785,6 +1787,11 @@ class HotBot:
             self.job()
         return self.call('/ron/rescue', json.dumps({'stage': stage, 'detail': detail}).encode(), timeout=30)
 
+    def rescue_picture(self, data):
+        if not self.key:
+            self.job()
+        return self.call('/ron/rescue/image', data, 'image/jpeg', timeout=60)
+
     def live(self, ident, rgb, n=0):
         """What the tablet shows right now. HotBot keeps only the newest; missing one does not matter."""
         try:
@@ -2065,6 +2072,12 @@ class Rescue:
         self.tell('restarted', 'The map would not move for two scans in a row, so Ron closed and reopened the game.')
         return True
 
+    def picture(self, rgb):
+        try:
+            self.hot.rescue_picture(jpeg(Image.fromarray(np.ascontiguousarray(rgb))))
+        except Exception as e:      # a picture is a nice-to-have, never a reason to stop
+            say('rescue picture not delivered:', e)
+
     def _look(self):
         self.next_look = self.clock() + random.uniform(180, 360)
         tablet = self.make_tablet()
@@ -2092,6 +2105,8 @@ class Rescue:
                 self.away, self.told = 0, ''
                 return 'home'
             self.away += 1
+            if self.away in (self.BACK_AT, self.BACK_AGAIN_AT) or (self.away >= self.RESTART_AT and self.told != 'stuck'):
+                self.picture(rgb)
             if self.away in (self.BACK_AT, self.BACK_AGAIN_AT):
                 time.sleep(random.uniform(.4, 1.6))
                 tablet.ask('input keyevent 4')

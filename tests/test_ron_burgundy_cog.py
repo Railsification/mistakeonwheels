@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.5.9'
+__version__ = '1.5.10'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -554,6 +554,27 @@ class RonCogTests(unittest.TestCase):
         for gid in (111, 222):
             self.assertEqual([d for d in self.cog._read(gid)['deliveries'].values()
                               if d['data'].get('notice_type') == 'rescue'], [])
+
+    def test_rescue_picture_is_posted_and_rate_limited(self):
+        class Pic(FakeRequest):
+            def __init__(self, data):
+                super().__init__()
+                self.data = data
+
+            async def read(self):
+                return self.data
+        sent = []
+
+        async def fake_send(gid, cid, text, data=None, name=None):
+            sent.append((gid, cid, name))
+            return True
+        self.cog._map_send = fake_send
+        self.assertEqual(body(run(self.cog.rescue_image(Pic(b'\xff\xd8jpegdata')))), {'ok': True})
+        self.assertEqual(sorted(sent), [(111, 1110, 'ron-tablet.jpg'), (222, 2220, 'ron-tablet.jpg')])
+        self.assertTrue(body(run(self.cog.rescue_image(Pic(b'\xff\xd8again'))))['skipped'])
+        self.assertEqual(len(sent), 2)
+        with self.assertRaises(ron.web.HTTPBadRequest):
+            run(self.cog.rescue_image(Pic(b'not a jpeg')))
 
     # ---- prefix commands ---------------------------------------------------------------
     def test_prefix_commands_require_manage_server(self):

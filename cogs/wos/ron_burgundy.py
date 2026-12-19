@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.13.1'
+__version__ = '1.13.2'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,7 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.13.2: POST /ron/rescue/image posts what the tablet shows in Ron's channels (at most one every 5 minutes).
 v1.13.1: rescue 'look' reports are only logged, never posted. A failed automatic banner sweep is no longer
 retried each time a newer scanner arrives (it kept Ron's monitor paused for hours).
 v1.13.0: POST /ron/rescue. The Pi's rescue watchdog (map scanner 1.19.0) reports when it woke the tablet,
@@ -738,6 +739,7 @@ class RonBurgundyCog(commands.Cog):
   self._map_task = None
   self._map_posting = set()
   self._map_version = None
+  self._rescue_picture_at = None
   bind_public_cog(self, bot)
   # Mark interrupted sends uncertain; never replay them automatically.
   for guild_id in self._guild_ids():
@@ -785,6 +787,7 @@ class RonBurgundyCog(commands.Cog):
    web.post('/ron/sync', self.sync),
    web.post('/ron/research', self.research),
    web.post('/ron/rescue', self.rescue),
+   web.post('/ron/rescue/image', self.rescue_image),
    web.get('/ron/map/next', self.map_next),
    web.post('/ron/map/status', self.map_status),
    web.post('/ron/map/image', self.map_image),
@@ -2533,6 +2536,21 @@ class RonBurgundyCog(commands.Cog):
       'data': {'notice_type': 'rescue', 'text': text}, 'state': 'queued'}
     self._save(b, gid)
   await self._deliver_pending()
+  return web.json_response({'ok': True})
+
+ async def rescue_image(self, request):
+  """A picture of the screen the rescue watchdog could not get past."""
+  self._auth(request)
+  data = await request.read()
+  if not data or len(data) > MAP_IMAGE_MAX or not data.startswith(b'\xff\xd8'):
+   raise web.HTTPBadRequest(text='Invalid picture')
+  now = datetime.now(timezone.utc)
+  if self._rescue_picture_at and now - self._rescue_picture_at < timedelta(minutes=5):
+   return web.json_response({'ok': True, 'skipped': True})
+  self._rescue_picture_at = now
+  for gid in self._guild_ids():
+   for cid in dict.fromkeys(self.bot.settings.feature_channels(gid, 'ron')):
+    await self._map_send(gid, cid, '**Ron rescue** — what the tablet shows right now', data, 'ron-tablet.jpg')
   return web.json_response({'ok': True})
 
  async def map_status(self, request):
