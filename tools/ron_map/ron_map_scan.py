@@ -36,7 +36,9 @@ Cancel. One look also carries on step by step (Cancel, then World, then check) i
 between steps.
 1.22.0: the World button is tapped only when the city screen is recognised (its bottom bar and the World
 icon). On the chat screen that spot is Send, so chat is now recognised (dark title bar, light text box,
-grey Send) and closed with its own back arrow. Any other screen gets Back. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
+grey Send) and closed with its own back arrow. Any other screen gets Back.
+1.23.0: the rescue watchdog only runs while rescue mode is ON in HotBot (`!ron rescue on` or the Pi
+dashboard switch). It is OFF by default, so normally the scanner never touches the tablet between scans. Touches go through scrcpy's official server (github.com/Genymobile/scrcpy), because
 that is the only way this tablet accepts two fingers, and because it is many times faster.
 """
 import base64
@@ -64,7 +66,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.22.0'
+__version__ = '1.23.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1758,6 +1760,7 @@ def ron_keys():
 class HotBot:
     def __init__(self):
         self.key, self.latest = None, ''
+        self.rescue_on = False      # rescue mode, decided in HotBot; OFF until it says otherwise
 
     def call(self, path, data=None, kind='application/json', key=None, timeout=60):
         req = urllib.request.Request(HOTBOT + path, data=data, headers={
@@ -1771,6 +1774,7 @@ class HotBot:
             try:
                 reply = self.call('/ron/map/next', key=key)
                 self.key, self.latest = key, str(reply.get('latest') or '')
+                self.rescue_on = reply.get('rescue') is True
                 return reply.get('job')
             except urllib.error.HTTPError as e:
                 if e.code != 401:
@@ -2236,7 +2240,7 @@ def main():
             if job:
                 ended = do_job(hot, job['id'], route=job.get('route'), cells=job.get('cells'))
                 checked = 0.0   # a fix may be waiting on GitHub
-                if ended == 'lost':
+                if ended == 'lost' and hot.rescue_on:
                     try:
                         rescue.frozen()
                     except Exception as e:      # the watchdog must never take the scanner down
@@ -2245,7 +2249,7 @@ def main():
                     rescue.lost = 0
                 rescue.away += 1                # a scan that ended is usually a scan that got lost
                 rescue.next_look = time.time() + random.uniform(5, 20)
-            elif rescue.due():
+            elif hot.rescue_on and rescue.due():
                 try:
                     rescue.look()
                 except Exception as e:      # the watchdog must never take the scanner down

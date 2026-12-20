@@ -3,7 +3,7 @@
 
 Simulated only: it does not prove behaviour on the real game or tablet.
 """
-__version__ = '1.5.0'
+__version__ = '1.6.0'
 
 import importlib.util
 import unittest
@@ -245,6 +245,19 @@ class RescueTests(unittest.TestCase):
             gaps.add(round(self.r.next_look - before))
         self.assertTrue(all(180 <= g <= 360 for g in gaps))
         self.assertGreater(len(gaps), 1)
+
+
+class RescueModeTests(unittest.TestCase):
+    def test_scanner_follows_hotbots_rescue_mode_and_is_off_by_default(self):
+        hot = scan.HotBot()
+        self.assertFalse(hot.rescue_on)
+        hot.key = 'k'
+        for reply, expected in (({'job': None, 'latest': '1.23.0', 'rescue': True}, True),
+                                ({'job': None, 'latest': '1.23.0', 'rescue': False}, False),
+                                ({'job': None, 'latest': '1.23.0'}, False)):     # older HotBot: OFF
+            hot.call = lambda path, data=None, kind=None, key=None, timeout=60, r=reply: r
+            hot.job()
+            self.assertIs(hot.rescue_on, expected)
 
 
 if __name__ == '__main__':

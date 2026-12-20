@@ -114,6 +114,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Install test packages (Pillow and numpy, used by the Ron Pi and map scanner tests)
+        run: python -m pip install --quiet pillow numpy
       - name: Run existing tests automatically
         shell: bash
         run: |

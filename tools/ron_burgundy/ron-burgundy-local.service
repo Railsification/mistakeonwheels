@@ -1,0 +1,20 @@
+[Unit]
+Description=Ron Burgundy modular Pi monitor (NO Railway)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/ron-burgundy/current
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/ron-burgundy/bridge.env
+ExecStart=/opt/ron-burgundy/.venv/bin/python /opt/ron-burgundy/current/dashboard.py
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/ron-burgundy /etc/ron-burgundy /tmp
+
+[Install]
+WantedBy=multi-user.target

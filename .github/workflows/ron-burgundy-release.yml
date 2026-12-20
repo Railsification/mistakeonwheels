@@ -1,0 +1,84 @@
+name: Ron Pi release
+
+# Publishes the Ron Burgundy Pi package for the Pi's own updater (tools/ron_burgundy/updates.py).
+# The updater checks GitHub every 3 hours for a release named ron-pi-vX.Y.Z holding
+# ron_burgundy_pi_monitor.zip and ron_burgundy_pi_monitor.zip.sha256, and installs a newer one.
+# To ship a Pi change: change the code and raise the tag in tools/ron_burgundy/RELEASE.
+# An existing release is never replaced.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/ron_burgundy/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ron-pi-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish the Pi release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Read the release tag
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$(tr -d '[:space:]' < tools/ron_burgundy/RELEASE)"
+          if [[ ! "$tag" =~ ^ron-pi-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tools/ron_burgundy/RELEASE must hold a tag like ron-pi-v2.14.0, got: $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Skip if this release already exists
+        id: exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if gh release view "${{ steps.tag.outputs.tag }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release ${{ steps.tag.outputs.tag }} already exists; nothing to publish."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check the Pi code before publishing
+        if: steps.exists.outputs.exists == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet pillow numpy
+          python -m compileall -q tools/ron_burgundy
+          python -m unittest discover -s tests -v
+      - name: Build the package and its checksum
+        if: steps.exists.outputs.exists == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          find tools/ron_burgundy -name '__pycache__' -prune -exec rm -rf {} +
+          zip -qr -X ron_burgundy_pi_monitor.zip tools/ron_burgundy
+          sha256sum ron_burgundy_pi_monitor.zip > ron_burgundy_pi_monitor.zip.sha256
+          cat ron_burgundy_pi_monitor.zip.sha256
+          unzip -l ron_burgundy_pi_monitor.zip | tail -1
+      - name: Publish the release
+        if: steps.exists.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "${{ steps.tag.outputs.tag }}" \
+            ron_burgundy_pi_monitor.zip ron_burgundy_pi_monitor.zip.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "${{ steps.tag.outputs.tag }}" \
+            --notes "Ron Burgundy Pi package ${{ steps.tag.outputs.tag }}. Installed automatically by the Pi's updater."

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check approved Ron Burgundy Pi releases every 3 hours
+
+[Timer]
+OnBootSec=15min
+OnUnitInactiveSec=3h
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

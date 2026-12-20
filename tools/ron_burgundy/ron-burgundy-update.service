@@ -1,0 +1,14 @@
+[Unit]
+Description=Check approved Ron Burgundy Pi releases
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/ron-burgundy/current
+EnvironmentFile=-/etc/ron-burgundy/github-token.env
+ExecStart=/opt/ron-burgundy/.venv/bin/python /opt/ron-burgundy/current/updates.py
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/opt/ron-burgundy /etc/ron-burgundy /etc/systemd/system /var/lib/ron-burgundy /tmp

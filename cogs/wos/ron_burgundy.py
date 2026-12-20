@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.13.6'
+__version__ = '1.14.0'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,10 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.14.0: Ron Pi on GitHub with automatic releases. Rescue mode is OFF unless turned on (`!ron rescue on|off|status`
+or the Pi dashboard switch); the scanner only rescues when it is on. Map scans run only when asked (no automatic
+banner sweep, no automatic retry when the scanner updates). Full chat check every 5 minutes (saved 2-minute
+settings move to 5). Discord posts once per version when HotBot, the Pi or the map scanner updates.
 v1.13.6: rescue stage 'chat' (Ron closed the chat screen).
 v1.13.5: rescue stage 'cancel' (Ron tapped Cancel on the Quit game? box).
 v1.13.4: rescue stage 'world' (Ron tapped the World button).
@@ -227,6 +231,7 @@ MAP_ZIP_KEEP = timedelta(days=3)
 MAP_ATTACH_MAX = 9 * 1024 * 1024          # Discord's limit for a normal server is 10 MB
 JOBS = {'calendar', 'mail', 'task_list', 'chat', 'help', 'notice', 'personal', 'chat_send'}
 # Jobs that carry their own payload and are never offered as a plain /ron check.
+RON_GLOBAL = 'ron_shared.json'                # rescue mode and announced versions (one Pi for every guild)
 RESCUE_STAGES = {
  'opened': 'The game was not on screen, so Ron opened it.',
  'back': 'A box was open over the game, so Ron pressed Back to close it.',
@@ -246,7 +251,7 @@ DEFAULT_SCHEDULE = {
  'calendar': {'enabled': True, 'cadence': 'daily', 'utc_hour': 0, 'utc_minute': 5},
  'mail': {'enabled': True, 'cadence': 'hourly', 'utc_minute': 0},
  'task_list': {'enabled': True, 'cadence': 'hybrid', 'utc_hours': [1,7,13,19], 'utc_minute': 15},
- 'chat': {'enabled': True, 'cadence': 'periodic', 'interval_seconds': 120},
+ 'chat': {'enabled': True, 'cadence': 'periodic', 'interval_seconds': 300},
  'help': {'enabled': False, 'cadence': 'periodic', 'interval_seconds': 600},
  'notice': {'enabled': True, 'cadence': 'every_other_hour', 'utc_minute': 20},
  'personal': {'enabled': False, 'cadence': 'trigger'},
@@ -444,6 +449,11 @@ def normalize(raw):
   if task.get('cadence') == 'trigger':
    task['cadence'] = 'hybrid'
   b['schedules']['task_list'] = task
+ # The full chat check moved from every 2 minutes to every 5 (random 4-6 on the Pi).
+ # Only the old default moves; any other saved choice is kept.
+ saved_chat = b['schedules'].get('chat')
+ if isinstance(saved_chat, dict) and saved_chat.get('interval_seconds') == 120:
+  b['schedules']['chat'] = {**saved_chat, 'interval_seconds': 300}
  b['tyrant_likes'] = tyrant_likes_cfg(b)
  return b
 
@@ -522,6 +532,10 @@ def alert_text(title, data):
    return None
   currency = discord.utils.escape_mentions(str(data['currency'])[:80])
   return f'**WoS · {safe}**\nSpend remaining **{currency}** before <t:{int(expire.timestamp())}:F>. This is a confirmed final-spending reminder near closing time.'
+ if data.get('notice_type') == 'ron_note':
+  value=' '.join(str(data.get('text') or '').split())
+  if not value:return None
+  return discord.utils.escape_mentions(value[:400])
  if data.get('notice_type') == 'rescue':
   value=' '.join(str(data.get('text') or '').split())
   if not value:return None
@@ -813,6 +827,21 @@ class RonBurgundyCog(commands.Cog):
   self._runner = runner
   info('Ron bridge enabled on Railway PORT (multi-guild)')
 
+ @commands.Cog.listener('on_ready')
+ async def announce_release(self):
+  """Post once per HotBot Ron version that it is live (saved, so reconnects never repeat it)."""
+  try:
+   async with self._lock:
+    states = {}
+    changed = self._note_version('hotbot', __version__,
+                                 f'HotBot Ron updated to {__version__} — live on Railway.', states, self._guild_ids())
+    for gid in changed:
+     self._save(states[gid], gid)
+   if changed:
+    await self._deliver_pending()
+  except Exception as exc:
+   err(f'Ron version notice failed: {type(exc).__name__}')
+
  async def cog_unload(self):
   if self._map_task:
    self._map_task.cancel()
@@ -931,6 +960,7 @@ class RonBurgundyCog(commands.Cog):
     'revision': self._control_revision(target_guild), 'alerts': primary['alerts'],
     'schedules': primary['schedules'], 'rules': primary['rules'],
     'plans': primary['plans'], 'jobs': all_jobs[:12], 'guilds': guilds,
+    'rescue': self._rescue_on(),
    })
 
  def _apply_update(self, b, item, guild_id):
@@ -940,7 +970,7 @@ class RonBurgundyCog(commands.Cog):
   data = item.get('data')
   if not isinstance(ident, str) or not re.fullmatch(r'[A-Za-z0-9_-]{10,100}', ident):
    return None
-  if kind not in ('event', 'task', 'mail', 'notification', 'reminder', 'status', 'research', 'plan_proposal', 'chat', 'capabilities') or not isinstance(data, dict):
+  if kind not in ('event', 'task', 'mail', 'notification', 'reminder', 'status', 'research', 'plan_proposal', 'chat', 'capabilities', 'rescue') or not isinstance(data, dict):
    return None
   if ident in b['updated_ids']:
    return ident
@@ -949,12 +979,19 @@ class RonBurgundyCog(commands.Cog):
   should_notify = False
   notice = data
   name = str(data.get('title') or kind)
-  if kind == 'capabilities':
+  if kind == 'rescue':
+   # The Pi dashboard's Rescue switch. Applied once (in sync), here only acknowledged.
+   if type(data.get('enabled')) is not bool:
+    return None
+  elif kind == 'capabilities':
    capabilities={k:bool(data.get(k)) for k in
        ('chat_capture_enabled','chat_send_calibrated','monitor_enabled',
         'healer_enabled','healer_calibrated')}
    pressed=parsed_utc(data.get('healer_last_pressed_utc'))
    if pressed:capabilities['healer_last_pressed_utc']=pressed.isoformat()
+   release=str(data.get('pi_release') or '')
+   if re.fullmatch(r'ron-pi-v\d+\.\d+\.\d+', release):
+    capabilities['pi_release']=release
    b['bridge_capabilities']=capabilities
   elif kind == 'chat':
    # The tablet's Alliance Chat is mirrored to every configured guild's own Ron
@@ -1124,6 +1161,8 @@ class RonBurgundyCog(commands.Cog):
      item.get('id') not in states.setdefault(gid, self._read(gid))['updated_ids'] for gid in targets)
     caps_new = item.get('kind') == 'capabilities' and any(
      item.get('id') not in states.setdefault(gid, self._read(gid))['updated_ids'] for gid in targets)
+    rescue_new = item.get('kind') == 'rescue' and any(
+     item.get('id') not in states.setdefault(gid, self._read(gid))['updated_ids'] for gid in targets)
     healer_before = self._healer_state(states, targets) if caps_new else None
     for gid in targets:
      b = states.setdefault(gid, self._read(gid))
@@ -1139,6 +1178,13 @@ class RonBurgundyCog(commands.Cog):
       changed.update(self._chat_followups(item, states, guild_ids))
      if caps_new:
       changed.update(self._helpall_announce(healer_before, states, targets, guild_ids))
+      release = (item.get('data') or {}).get('pi_release')
+      if isinstance(release, str) and re.fullmatch(r'ron-pi-v\d+\.\d+\.\d+', release):
+       changed.update(self._note_version('pi', release, 'Ron Pi updated to ' + release + ' — installed and running.',
+                                         states, guild_ids))
+     if rescue_new:
+      on = (item.get('data') or {}).get('enabled') is True
+      changed.update(self._set_rescue(on, 'the Pi dashboard', states, guild_ids))
      # The daily Stamina/Arena chat line is now typed once by _daily_reset_tick()
      # together with the combined Discord message (see routine_chat_reminder()).
    # All guild state (including queued deliveries) is durable before ack.
@@ -1440,6 +1486,53 @@ class RonBurgundyCog(commands.Cog):
   self._change.set()
   self._change = asyncio.Event()
 
+ # ---- shared Ron settings (one tablet, one Pi): rescue mode and announced versions ----
+
+ def _ron_global(self):
+  raw = load_global_json(RON_GLOBAL, {})
+  raw = raw if isinstance(raw, dict) else {}
+  raw['rescue_enabled'] = raw.get('rescue_enabled') is True
+  raw['versions'] = raw.get('versions') if isinstance(raw.get('versions'), dict) else {}
+  return raw
+
+ def _rescue_on(self):
+  return self._ron_global()['rescue_enabled']
+
+ def _queue_note(self, states, guild_ids, ident, text):
+  """Queue one plain Ron post in every configured guild's Ron channels. Returns changed guilds."""
+  touched = set()
+  for gid in guild_ids:
+   b = states.setdefault(gid, self._read(gid))
+   for cid in dict.fromkeys(self.bot.settings.feature_channels(gid, 'ron')):
+    b['deliveries'].setdefault(ident + ':' + str(cid), {
+     'id': ident, 'channel_id': int(cid), 'title': 'Ron',
+     'data': {'notice_type': 'ron_note', 'text': text}, 'state': 'queued'})
+    touched.add(gid)
+  return touched
+
+ def _note_version(self, key, version, text, states, guild_ids):
+  """Post once per new version (HotBot, Pi, map scanner); restarts never repeat it."""
+  g = self._ron_global()
+  if g['versions'].get(key) == version:
+   return set()
+  g['versions'][key] = version
+  save_global_json(RON_GLOBAL, g)
+  return self._queue_note(states, guild_ids, 'version_' + key + '_' + re.sub(r'[^A-Za-z0-9]', '_', version)[:60], text)
+
+ def _set_rescue(self, on, source, states, guild_ids):
+  g = self._ron_global()
+  if g['rescue_enabled'] == on:
+   return set()
+  g['rescue_enabled'] = on
+  save_global_json(RON_GLOBAL, g)
+  self._change.set()
+  self._change = asyncio.Event()
+  info(f'Ron rescue mode {"ON" if on else "OFF"} ({source})')
+  return self._queue_note(states, guild_ids, 'rescue_mode_' + secrets.token_hex(6),
+                          f'**Ron rescue mode {"ON" if on else "OFF"}** (from {source}).'
+                          + (' Ron will get the tablet back to the World Map if it is stuck, and post each step here.'
+                             if on else ' No rescue steps or rescue posts until it is turned on again.'))
+
  def _healer_state(self, states, guild_ids):
   """Last reported Help All state (True/False), or None if the Pi never reported one."""
   for gid in guild_ids:
@@ -1628,6 +1721,9 @@ class RonBurgundyCog(commands.Cog):
                 else 'Needs chat input/Send calibration')
   lines.append(f'Chat reading: {"enabled" if caps.get("chat_capture_enabled") else "not yet confirmed"}; sending: {chat_state}')
   lines.append('Pi monitor: ' + ('**ON**' if caps.get('monitor_enabled') else '**OFF**' if 'monitor_enabled' in caps else 'unknown (no report yet)'))
+  if caps.get('pi_release'):
+   lines.append(f"Pi version: {caps['pi_release']}")
+  lines.append('Rescue mode: ' + ('**ON**' if self._rescue_on() else '**OFF**'))
   healer = 'ON' if caps.get('healer_enabled') else 'OFF'
   healer_ready = 'calibrated' if caps.get('healer_calibrated') else 'no Help icon calibration (Help page must be open or Alliance/Help buttons taught)'
   lines.append(f'Alliance Help All: {healer} ({healer_ready})')
@@ -2242,6 +2338,7 @@ class RonBurgundyCog(commands.Cog):
                 '`!ron daily` — the daily "Before reset" message (Stamina, Arena, likes, stores/events ending): `on|off`, `time 23:45`, `chat on|off`\n'
                 '`!ron likes` — daily "like the Frostdragon Tyrant for gems" reminder after Tyrant (15 min before reset)\n'
                 '`!ron helpall on|off|status` — control Alliance Help All on the Pi\n'
+                '`!ron rescue on|off|status` — rescue mode: gets the tablet back to the World Map if Ron is stuck (OFF by default)\n'
                 'In WoS Alliance Chat, R4/R5 can type `!ron helpall on|off` any time.\n'
                 '`!ron helpall lock` / `unlock` — block or allow that chat control\n'
                 'Slash versions: `/ron status`, `/ron chat_send`, `/ron check`, `/ron events` …')
@@ -2324,6 +2421,26 @@ class RonBurgundyCog(commands.Cog):
   done = [await self._queue_check(ctx.guild.id, k) for k in ('chat', 'task_list', 'mail', 'calendar', 'help')]
   await ctx.send(f"Diagnosis requested ({', '.join(done)}). The Pi runs one tablet action at a time; "
                  'use `!ron status` for results.')
+
+ @ron_prefix.command(name='rescue')
+ async def ron_prefix_rescue(self, ctx: commands.Context, state: str = ''):
+  """!ron rescue on|off|status — the backup that gets the tablet home. OFF unless turned on."""
+  if not await self._prefix_manager(ctx):
+   return
+  word = state.strip().casefold()
+  if word in ('on', 'off'):
+   async with self._lock:
+    states = {}
+    who = getattr(ctx.author, 'display_name', '') or 'an officer'
+    changed = self._set_rescue(word == 'on', f'Discord ({who})', states, self._guild_ids())
+    for gid in changed:
+     self._save(states[gid], gid)
+   if not changed:
+    await ctx.send(f'Rescue mode is already **{word.upper()}**.')
+   await self._deliver_pending()
+   return
+  await ctx.send('Rescue mode is **' + ('ON' if self._rescue_on() else 'OFF') + '**. '
+                 'Use `!ron rescue on` or `!ron rescue off` (also a switch on the Pi dashboard).')
 
  @ron_prefix.group(name='monitor', invoke_without_command=True)
  async def ron_prefix_monitor(self, ctx: commands.Context):
@@ -2439,41 +2556,18 @@ class RonBurgundyCog(commands.Cog):
     save_global_json(MAP_DATA, m)
    after = parsed_utc(m.get('offered_after'))
    agent = str((request.headers or {}).get('User-Agent') or '')[:60]
+   announced = set()
    if agent.startswith('ron-map-scan/') and agent != m.get('scanner', 'ron-map-scan/1.0.0'):
-    def version(name):
-     found = re.fullmatch(r'ron-map-scan/(\d+)\.(\d+)\.(\d+)', name or '')
-     return tuple(map(int, found.groups())) if found else (0, 0, 0)
-    least = tuple(map(int, MAP_SCANNER_MIN.split('.')))
-    outdated = m.get('state') == 'completed' and version(m.get('scanner')) < least <= version(agent)
+    # A new scanner never starts or retries a scan by itself: scans run only when asked.
     m['scanner'] = agent
-    failed_at = parsed_utc(m.get('created_utc'))
-    if ((m.get('state') == 'failed' or outdated) and failed_at and now - failed_at < MAP_RETRY_WINDOW
-        and not (m.get('kind') == 'banners' and m.get('banners_auto'))):
-     was_on = self._map_monitor_on() or bool(m.get('restore'))
-     m.update(state='queued', detail='Trying again with the updated scanner', offered_after=utcnow(),
-              restore=was_on, monitor_touched=False, recoveries=0, posted=[], zip=None, stop=False, notify=False)
-     if self._map_monitor_on():
-      self._expire_everywhere()
-      self._map_monitor(m, False)
-     if outdated:
-      m['kind'] = 'nodes'     # the map itself is done; only the resource nodes are still missing
-     info('Ron map scan: retrying with ' + agent)
-     self._map_save(m)
-    else:
-     save_global_json(MAP_DATA, m)
-   if (m.get('banners_auto') != MAP_BANNER_TAG and m.get('state') not in MAP_ACTIVE and m.get('guild_id')
-       and scanner_version(agent) >= (1, 18, 0) and not m.get('restore') and not m.get('monitor_touched')):
-    was_on = self._map_monitor_on()
-    m = {**{k: m.get(k) for k in ('guild_id', 'channel_id', 'scanner_seen', 'scanner')},
-         'id': 'map_' + secrets.token_hex(12), 'state': 'queued', 'detail': 'Waiting for the tablet',
-         'created_utc': utcnow(), 'offered_after': utcnow(), 'restore': was_on, 'monitor_touched': False,
-         'recoveries': 0, 'posted': [], 'stop': False, 'notify': False, 'kind': 'banners',
-         'banners_auto': MAP_BANNER_TAG}
-    if was_on:
-     self._expire_everywhere()
-     self._map_monitor(m, False)
-    info('Ron map scan: banner sweep queued by itself')
-    self._map_save(m)
+    save_global_json(MAP_DATA, m)
+   if scanner_version(agent) > (0, 0, 0):
+    states = {}
+    announced = self._note_version('scanner', agent.split('/', 1)[1],
+                                   'Ron map scanner updated to ' + agent.split('/', 1)[1] + ' on the Pi.',
+                                   states, self._guild_ids())
+    for gid in announced:
+     self._save(states[gid], gid)
    ready = (m.get('state') == 'queued' and not m.get('stop') and after is not None and after <= now
             and not self._map_monitor_on() and not self._active_tablet_job('monitor_control'))
    job = {'id': m['id']} if ready else None
@@ -2481,7 +2575,9 @@ class RonBurgundyCog(commands.Cog):
     job['route'] = MAP_NODE_ROUTE
    if job and m.get('kind') == 'banners':
     job['cells'] = self._map_cells()
-  return web.json_response({'job': job, 'latest': self._map_latest()})
+  if announced:
+   await self._deliver_pending()
+  return web.json_response({'job': job, 'latest': self._map_latest(), 'rescue': self._rescue_on()})
 
  def _map_cells(self):
   try:
@@ -2543,6 +2639,9 @@ class RonBurgundyCog(commands.Cog):
   info(f'Ron rescue: {stage} - {text}')
   if stage == 'look':
    return web.json_response({'ok': True})
+  if not self._rescue_on():
+   # Rescue mode is off: never post (an older scanner may still report).
+   return web.json_response({'ok': True, 'skipped': True})
   async with self._lock:
    for gid in self._guild_ids():
     b = self._read(gid)
@@ -2561,6 +2660,8 @@ class RonBurgundyCog(commands.Cog):
   data = await self._read_big(request, MAP_IMAGE_MAX)
   if not data.startswith(b'\xff\xd8'):
    raise web.HTTPBadRequest(text='Invalid picture')
+  if not self._rescue_on():
+   return web.json_response({'ok': True, 'skipped': True})
   now = datetime.now(timezone.utc)
   if self._rescue_picture_at and now - self._rescue_picture_at < timedelta(minutes=5):
    return web.json_response({'ok': True, 'skipped': True})

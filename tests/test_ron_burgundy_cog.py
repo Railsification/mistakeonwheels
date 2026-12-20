@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.5.12'
+__version__ = '1.6.0'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -542,7 +542,14 @@ class RonCogTests(unittest.TestCase):
                    'data': {'chat_send_calibrated': False, 'healer_enabled': True}})
         self.assertEqual(self.jobs('chat_send'), [])
 
+    def rescue_mode(self, on):
+        states = {}
+        changed = self.cog._set_rescue(on, 'test', states, self.cog._guild_ids())
+        for gid in changed:
+            self.cog._save(states[gid], gid)
+
     def test_rescue_report_posts_to_ron_channels(self):
+        self.rescue_mode(True)
         resp = run(self.cog.rescue(FakeRequest({'stage': 'restarted', 'detail': 'Reopened the game @everyone'})))
         self.assertEqual(body(resp), {'ok': True})
         for gid in (111, 222):
@@ -567,7 +574,67 @@ class RonCogTests(unittest.TestCase):
             self.assertEqual([d for d in self.cog._read(gid)['deliveries'].values()
                               if d['data'].get('notice_type') == 'rescue'], [])
 
+    def test_rescue_is_silent_while_rescue_mode_is_off(self):
+        self.assertFalse(self.cog._rescue_on())                  # OFF by default
+        self.assertTrue(body(run(self.cog.rescue(FakeRequest({'stage': 'back'}))))['skipped'])
+        for gid in (111, 222):
+            self.assertEqual([d for d in self.cog._read(gid)['deliveries'].values()
+                              if d['data'].get('notice_type') == 'rescue'], [])
+
+    def test_rescue_mode_from_discord_and_from_the_pi_dashboard(self):
+        ctx = FakeCtx(222)
+        run(self.cog.ron_prefix_rescue.callback(self.cog, ctx, 'on'))
+        self.assertTrue(self.cog._rescue_on())
+        notes = [d for d in self.cog._read(111)['deliveries'].values() if d['data'].get('notice_type') == 'ron_note']
+        self.assertTrue(any('rescue mode ON' in d['data']['text'] for d in notes))
+        run(self.cog.ron_prefix_rescue.callback(self.cog, ctx, 'on'))
+        self.assertIn('already', ctx.sent[-1])
+        run(self.cog.ron_prefix_rescue.callback(self.cog, ctx, 'status'))
+        self.assertIn('**ON**', ctx.sent[-1])
+        self.assertTrue(body(run(self.cog.control(FakeRequest(query={'revision': '0', 'wait': '0'}))))['rescue'])
+        # The dashboard switch arrives through the normal sync and is applied once.
+        item = {'id': 'rescue_0000000001', 'kind': 'rescue', 'data': {'enabled': False, 'source': 'dashboard'}}
+        self.assertEqual(body(run(self.cog.sync(FakeRequest({'updates': [item]}))))['ack'], ['rescue_0000000001'])
+        self.assertFalse(self.cog._rescue_on())
+        run(self.cog.sync(FakeRequest({'updates': [item]})))
+        offs = [d for d in self.cog._read(111)['deliveries'].values()
+                if d['data'].get('notice_type') == 'ron_note' and 'rescue mode OFF' in d['data']['text']]
+        self.assertEqual(len(offs), 1)                         # a repeated report posts nothing more
+        denied = FakeCtx(222, manager=False)
+        run(self.cog.ron_prefix_rescue.callback(self.cog, denied, 'on'))
+        self.assertFalse(self.cog._rescue_on())
+
+    def test_versions_are_announced_once_each(self):
+        caps = {'id': 'caps_0000000090', 'kind': 'capabilities',
+                'data': {'monitor_enabled': True, 'pi_release': 'ron-pi-v2.14.0'}}
+        run(self.cog.sync(FakeRequest({'updates': [caps]})))
+        run(self.cog.sync(FakeRequest({'updates': [{**caps, 'id': 'caps_0000000091'}]})))
+        notes = [d['data']['text'] for d in self.cog._read(111)['deliveries'].values()
+                 if d['data'].get('notice_type') == 'ron_note']
+        self.assertEqual(sum('ron-pi-v2.14.0' in n for n in notes), 1)
+        self.assertEqual(self.cog._read(111)['bridge_capabilities']['pi_release'], 'ron-pi-v2.14.0')
+        run(self.cog.announce_release())
+        run(self.cog.announce_release())
+        notes = [d['data']['text'] for d in self.cog._read(222)['deliveries'].values()
+                 if d['data'].get('notice_type') == 'ron_note']
+        self.assertEqual(sum(ron.__version__ in n and 'HotBot' in n for n in notes), 1)
+        r = FakeRequest(); r.headers['User-Agent'] = 'ron-map-scan/1.23.0'
+        reply = body(run(self.cog.map_next(r)))
+        self.assertIn('rescue', reply)
+        run(self.cog.map_next(r))
+        notes = [d['data']['text'] for d in self.cog._read(111)['deliveries'].values()
+                 if d['data'].get('notice_type') == 'ron_note']
+        self.assertEqual(sum('scanner updated to 1.23.0' in n for n in notes), 1)
+
+    def test_saved_two_minute_chat_check_moves_to_five(self):
+        self.assertEqual(ron.normalize({'schedules': {'chat': {'enabled': True, 'cadence': 'periodic',
+                                                               'interval_seconds': 120}}})['schedules']['chat']['interval_seconds'], 300)
+        self.assertEqual(ron.normalize({'schedules': {'chat': {'enabled': True, 'cadence': 'periodic',
+                                                               'interval_seconds': 90}}})['schedules']['chat']['interval_seconds'], 90)
+        self.assertEqual(ron.baseline()['schedules']['chat']['interval_seconds'], 300)
+
     def test_rescue_picture_is_posted_and_rate_limited(self):
+        self.rescue_mode(True)
         class Pic(FakeRequest):
             def __init__(self, data):
                 super().__init__()
@@ -935,7 +1002,7 @@ class MapScanTests(RonCogTests):
         self.assertIn('stopped answering', self.sent()[-1])
         self.assertTrue(self.pi_applies())
 
-    def test_updated_scanner_retries_a_failed_scan_once(self):
+    def test_updated_scanner_never_retries_a_failed_scan_by_itself(self):
         def poll(version):
             r = FakeRequest()
             r.headers['User-Agent'] = 'ron-map-scan/' + version
@@ -944,16 +1011,12 @@ class MapScanTests(RonCogTests):
         ident = poll('1.0.0')['id']
         self.tell(ident, 'failed', 'adb: no')
         self.assertTrue(self.pi_applies()); self.tick()
-        self.assertIsNone(poll('1.0.0'))             # same scanner: no endless retry
-        self.assertIsNone(poll('1.1.0'))             # queued, waiting for the monitor to let go
-        self.assertFalse(self.pi_applies())
-        self.assertEqual(poll('1.1.0')['id'], ident)
-        self.tell(ident, 'failed', 'again')
-        self.assertTrue(self.pi_applies()); self.tick()
+        self.assertIsNone(poll('1.0.0'))
+        self.assertIsNone(poll('1.1.0'))             # a new scanner does not start anything
         self.assertIsNone(poll('1.1.0'))
-        self.assertEqual(len(self.sent()), 2)
+        self.assertEqual(self.cog._map_read()['state'], 'failed')
 
-    def test_old_scanner_hands_over_to_the_new_one(self):
+    def test_outdated_scanner_is_stopped_and_nothing_restarts_by_itself(self):
         def req(version, payload=None):
             r = FakeRequest(payload)
             r.headers['User-Agent'] = 'ron-map-scan/' + version
@@ -964,12 +1027,10 @@ class MapScanTests(RonCogTests):
         self.assertEqual(body(run(self.cog.map_status(req('1.8.0', msg)))), {'stop': True})
         run(self.cog.map_status(req('1.8.0', {**msg, 'state': 'failed'})))
         self.assertIsNone(body(run(self.cog.map_next(req('1.8.0'))))['job'])
-        self.assertEqual(body(run(self.cog.map_next(req(ron.MAP_SCANNER_MIN))))['job']['id'], ident)
-        self.assertEqual(body(run(self.cog.map_status(req(ron.MAP_SCANNER_MIN, msg)))), {'stop': False})
-        self.tick()
-        self.assertEqual(self.sent(), [])
+        self.assertIsNone(body(run(self.cog.map_next(req(ron.MAP_SCANNER_MIN))))['job'])
+        self.assertEqual(self.cog._map_read()['state'], 'failed')
 
-    def test_scan_finished_by_an_outdated_scanner_is_done_again_once(self):
+    def test_finished_scan_is_never_redone_by_a_newer_scanner(self):
         def poll(version):
             r = FakeRequest(); r.headers['User-Agent'] = 'ron-map-scan/' + version
             return body(run(self.cog.map_next(r)))['job']
@@ -977,16 +1038,11 @@ class MapScanTests(RonCogTests):
         poll('1.12.0')
         m = self.cog._map_read(); m['state'] = 'completed'; self.cog._map_save(m)
         self.assertIsNone(poll('1.12.0'))
-        poll(ron.MAP_SCANNER_MIN)
-        self.assertEqual(self.cog._map_read()['state'], 'queued')
-        self.assertEqual(self.cog._map_read()['kind'], 'nodes')
-        self.assertEqual(poll(ron.MAP_SCANNER_MIN)['route'], ron.MAP_NODE_ROUTE)
-        m = self.cog._map_read(); m['state'] = 'completed'; m['banners_auto'] = ron.MAP_BANNER_TAG; self.cog._map_save(m)
         self.assertIsNone(poll(ron.MAP_SCANNER_MIN))
         self.assertIsNone(poll('99.0.0'))
         self.assertEqual(self.cog._map_read()['state'], 'completed')
 
-    def test_banner_sweep_runs_once_by_itself_and_posts_banners_json(self):
+    def test_banner_sweep_only_when_asked_and_posts_banners_json(self):
         from unittest import mock
         def poll(version):
             r = FakeRequest(); r.headers['User-Agent'] = 'ron-map-scan/' + version
@@ -995,9 +1051,11 @@ class MapScanTests(RonCogTests):
         poll('1.17.5')
         m = self.cog._map_read(); m['state'] = 'completed'; self.cog._map_save(m)
         self.assertIsNone(poll('1.17.5'))
-        job = poll('1.18.0')
+        self.assertIsNone(poll('1.18.0'))            # never starts by itself
+        self.assertEqual(self.cog._map_read()['state'], 'completed')
+        self.assertIn('queued', run(self.cog._map_start(222, 2220, kind='banners')))
+        job = poll('1.18.0') or poll('1.18.0')
         self.assertEqual(self.cog._map_read()['kind'], 'banners')
-        job = job or poll('1.18.0')
         self.assertTrue(job['cells'])
         found = [('APX', 'Banner', 600, 960), ('nom', 'Farm', 300, 500)]
         with mock.patch.object(ron, 'read_view', return_value=(found, (1200, 1920))):

@@ -1,0 +1,135 @@
+{
+  "bridge_url": "",
+  "bridge_token": "",
+  "adb_prefix": [
+    "adb"
+  ],
+  "data_dir": "/var/lib/ron-burgundy",
+  "poll_seconds": 9,
+  "mail_minute_utc": 10,
+  "calendar_minute_utc": 2,
+  "post_enabled": false,
+  "timing": {
+    "tap_jitter_px": 3,
+    "wait_jitter_seconds": 0.25,
+    "schedule_jitter_seconds": 150
+  },
+  "screens": {
+    "chat": {
+      "crop": null,
+      "psm": 11,
+      "screen_marker": "",
+      "input_tap": null,
+      "send_tap": null,
+      "open": [],
+      "return": [],
+      "recover": []
+    },
+    "calendar": {
+      "crop": null,
+      "psm": 11,
+      "screen_marker": "Events",
+      "markers": [
+        "Events",
+        "UTC Time"
+      ],
+      "open": [],
+      "return": [],
+      "scroll": {
+        "steps": [
+          {
+            "swipe": [
+              600,
+              1450,
+              600,
+              690
+            ],
+            "wait": 1.5,
+            "duration_ms": 650
+          }
+        ],
+        "max_pages": 8
+      },
+      "detail_points_by_page": [],
+      "popup_markers": [
+        "Go"
+      ],
+      "detail_return": [
+        {
+          "back": true,
+          "wait": 1.1
+        }
+      ]
+    },
+    "mail": {
+      "crop": null,
+      "psm": 11,
+      "screen_marker": "Mail",
+      "open": [],
+      "return": [],
+      "tabs": [
+        {
+          "name": "alliance",
+          "tap": null,
+          "message_taps": [],
+          "detail_markers": [],
+          "detail_return": [
+            {
+              "back": true,
+              "wait": 1.1
+            }
+          ]
+        },
+        {
+          "name": "system",
+          "tap": null,
+          "message_taps": [],
+          "detail_markers": [],
+          "detail_return": [
+            {
+              "back": true,
+              "wait": 1.1
+            }
+          ]
+        }
+      ]
+    },
+    "task_list": {
+      "crop": null,
+      "red_dot_region": null,
+      "psm": 11,
+      "screen_marker": "Task List",
+      "markers": [
+        "Task List",
+        "UTC Time"
+      ],
+      "open": [],
+      "return": []
+    }
+  },
+  "help": {
+    "enabled": false,
+    "interval_seconds": 18,
+    "open": [],
+    "return": [],
+    "screen_marker": "",
+    "region": null,
+    "template": "",
+    "tap": null,
+    "max_error": 0.12,
+    "fast_only": true,
+    "fast_interval_ms": 300
+  },
+  "monitor_enabled": false,
+  "calibration": {
+    "buttons": {},
+    "routes": {},
+    "calendar_icons": {}
+  },
+  "game_package": "com.gof.global",
+  "world_chat_preview": {
+    "enabled": true,
+    "region": null,
+    "interval_ms": 600
+  }
+}
