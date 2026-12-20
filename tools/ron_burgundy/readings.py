@@ -1,7 +1,7 @@
 # tools/ron_burgundy/readings.py
 from __future__ import annotations
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 import re
 from datetime import datetime, timezone
@@ -51,7 +51,7 @@ def extract_readings(label: str, state: str, ocr: str, when: datetime) -> list[d
     note = {"chat":"Visible Alliance Chat (OCR — review)",
             "calendar":"Event calendar page (UTC, OCR — dates require review)",
             "task_list":"Task List (UTC, OCR — review)",
-            "mail":f"{(category or "").title()} Mail list (subjects/previews ONLY, OCR — review)"}[kind]
+            "mail":f"{(category or '').title()} Mail list (subjects/previews ONLY, OCR — review)"}[kind]
     text = note + "\n" + "\n".join(lines[:65])
     return [{"kind": kind, "source": label, "category": category,
              "text": text[:5000], "read_utc": when.astimezone(timezone.utc).isoformat()}]
