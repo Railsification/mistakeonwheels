@@ -1,7 +1,7 @@
 # tools/ron_burgundy/dashboard.py
 from __future__ import annotations
 
-__version__ = "2.14.0"
+__version__ = "2.14.1"
 
 import base64
 import copy
@@ -1229,9 +1229,16 @@ class LocalController:
         self.tablet.tap(*pos)
         self.journal.mark_run('__help_last_action', 'Opening Help screen (seen while navigating)')
         self.spam_help_all()
-        nav = self.agent._navigator()
-        nav._leave_help_panel(self.tablet.screen())
+        self.leave_help_if_open()
         return True
+
+    def leave_help_if_open(self) -> bool:
+        """Back out of the Help page only when the cheap pixel check says it is open."""
+        from healer import help_panel_visible
+        shot = self.tablet.screen()
+        if not help_panel_visible(shot):
+            return False
+        return self.agent._navigator()._leave_help_panel(shot)
 
     def spam_help_all(self, seconds: float | None = None, first=None) -> int:
         """On the Help page: press Help All several times a second until nothing is left.
@@ -1400,7 +1407,7 @@ class LocalController:
             # On the Help page (Ron opened it, or someone left it open): spam
             # Help All until nothing is left, then straight back to the map.
             pressed = self.spam_help_all(first=frame)
-            self.agent._navigator()._leave_help_panel(self.tablet.screen())
+            self.leave_help_if_open()
             if not pressed and self.journal.run_key('__help_last_action') != 'Help page: nothing to help; back to World Map':
                 self.journal.mark_run('__help_last_action', 'Help page: nothing to help; back to World Map')
             return 'pressed' if pressed else 'waiting'
@@ -1413,7 +1420,7 @@ class LocalController:
             self.tablet.tap(*pos)
             self.journal.mark_run('__help_last_action', 'Opening Help screen')
             pressed = self.spam_help_all()
-            self.agent._navigator()._leave_help_panel(self.tablet.screen())
+            self.leave_help_if_open()
             return 'pressed' if pressed else 'opened'
         state = recognize_fast(frame)
         if state == 'world':
