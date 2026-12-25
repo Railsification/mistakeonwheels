@@ -659,3 +659,44 @@ class BannerSweepPlanTests(unittest.TestCase):
         self.assertTrue(pts)
         self.assertTrue(all(450 < x < 560 and 450 < y < 560 for x, y in pts))
         self.assertEqual(scan.sweep_targets([], off, (1920, 1200, 3)), [])
+
+
+class BannerSweepRunTests(unittest.TestCase):
+    def test_sweep_runs_end_to_end_on_a_fake_tablet(self):
+        import tempfile
+
+        class T:
+            size, state, fingers = (600, 960), 2222, True
+
+            def __init__(self):
+                self.x, self.y, self.z = 300.0, 300.0, 0
+
+            def awake_in_game(self): return True
+            def touch(self): return True
+            def my_city(self, rgb): return False
+
+            def zoom(self, out=True):
+                self.z = max(-12, self.z + (1 if out else -1))
+                return True
+
+            def screen(self):
+                return np.random.default_rng(int(self.x * 7 + self.y * 13)).integers(0, 255, (960, 600, 3), dtype=np.uint8)
+
+            def where(self, rgb):
+                return (int(self.x), int(self.y)) if self.z <= -10 else None
+
+            def swipe(self, x1, y1, x2, y2, ms):
+                dx, dy = x1 - x2, y1 - y2
+                self.x += .04 * dx + .04 * dy
+                self.y += -.04 * dx + .04 * dy
+        t = T()
+        sc = scan.Scan(t, tempfile.mkdtemp(), lambda *a, **k: None, lambda n: None)
+        sent = []
+
+        def read(rgb, at, off):
+            sent.append(at)
+            return {'labels': 2 if t.z == -11 else 0}
+        got = sc.banners([[48, 48, 50]], read)
+        self.assertGreater(got, 0)
+        self.assertGreater(len(sent), 3)
+        self.assertTrue(callable(sc.go_to_tile))

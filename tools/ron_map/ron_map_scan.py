@@ -46,6 +46,8 @@ import hashlib
 import io
 import itertools
 import json
+import threading
+import queue
 import os
 import random
 import re
@@ -66,7 +68,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.24.0'
+__version__ = '1.24.1'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1066,7 +1068,7 @@ class Scan:
         best, best_step = 0, 0
         for spot in BANNER_SPOTS:
             self.report(f'Going to {spot[0]}:{spot[1]}, where banners were seen')
-            if self.reach(spot, 80) is None:
+            if self.go_to_tile(spot, 80) is None:
                 self.report(f'Could not get to {spot[0]}:{spot[1]}')
                 continue
             step = 0
@@ -1091,7 +1093,7 @@ class Scan:
                     step += 1
                     break
                 self.off = self.measure()
-                self.reach(spot, 20)
+                self.go_to_tile(spot, 20)
             if best:
                 for _ in range(step - best_step):
                     self.t.zoom(False)
@@ -1108,21 +1110,37 @@ class Scan:
         self.off = self.measure()
         targets = sweep_targets(cells, self.off, self.rgb.shape)
         self.report(f'Sweeping {len(targets)} views')
-        seen, missed = 0, 0
+        seen, missed, last = 0, 0, {}
+        work = queue.Queue(maxsize=6)
+
+        def sender():                      # HotBot reads while Ron keeps moving
+            nonlocal seen, last
+            while True:
+                item = work.get()
+                if item is None:
+                    return
+                try:
+                    last = read(*item) or {}
+                    seen += int(last.get('labels', 0))
+                except Exception as e:      # one lost view must not stop the sweep
+                    say('view not sent:', e)
+        helper = threading.Thread(target=sender, daemon=True)
+        helper.start()
         for n, t in enumerate(targets):
             if time.time() - self.began > MAX_SECONDS:
                 self.report('Out of time, stopping the sweep here')
                 break
-            if self.reach(t) is None:
+            if self.go_to_tile(t) is None:
                 missed += 1
                 if missed > 25 and missed > n // 4:
                     raise Lost('Ron kept losing his place on the map' + self.story(),
                                [('What Ron was looking at', self.rgb)])
                 continue
-            reply = read(self.rgb, self.here, self.off) or {}
-            seen += int(reply.get('labels', 0))
+            work.put((self.rgb.copy(), self.here, [list(r) for r in self.off]))
             if n % 10 == 0:
-                self.report(f'View {n + 1} of {len(targets)}, {seen} names read, {reply.get("total", 0)} banners so far')
+                self.report(f'View {n + 1} of {len(targets)}, {seen} names read, {last.get("total", 0)} banners so far')
+        work.put(None)
+        helper.join(timeout=600)
         return seen
 
     def where_now(self):
@@ -1166,9 +1184,14 @@ class Scan:
         m, *_ = np.linalg.lstsq(np.array(rows, float), np.array(cols, float), rcond=None)
         return m.T.tolist()                  # tiles = off @ pixels
 
-    def reach(self, t, tries=6):
+    def go_to_tile(self, t, tries=6):
         """Bring tile t to the middle of the screen, near enough that the view covers its square."""
         inv = np.linalg.inv(np.array(self.off))
+        if self.here is not None:
+            h, w = self.rgb.shape[:2]
+            per = max(1.0, min(np.abs(np.array(self.off) @ np.array([.34 * w, 0])).max(),
+                               np.abs(np.array(self.off) @ np.array([0, .26 * h])).max()))
+            tries = max(tries, int(np.abs(np.array(t, float) - np.array(self.here, float)).max() / per) + 4)
         for _ in range(tries):
             got = self.where_now()
             if got is None:
