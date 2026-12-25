@@ -1,6 +1,6 @@
 # tests/test_ron_queue_recovery.py
 from __future__ import annotations
-__version__ = '1.0.2'
+__version__ = '1.0.3'
 
 import json
 import sys
@@ -88,9 +88,8 @@ class QueueRecoveryTests(unittest.TestCase):
             worker.join(timeout=3)
         self.assertEqual(self._state('test_job_abcdef125'),'completed')
         scheduled.assert_called_once()
-        # Help All no longer parks on the Help page, so background checks keep running
-        # with it on (a Help icon pre-empts them instead).
-        periodic.assert_called()
+        # Help All parks on the Help page, so background checks wait while it is on.
+        periodic.assert_not_called()
 
     def test_world_preview_forwards_bare_ron_command(self):
         self.ctrl.agent.queue_screenshot('world_chat', self.tablet.screen())

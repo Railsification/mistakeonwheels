@@ -1,7 +1,7 @@
 # tests/test_ron_help_control.py
 from __future__ import annotations
 
-__version__ = '1.1.0'
+__version__ = '1.2.0'
 
 import json
 import sys
@@ -18,6 +18,7 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parents[1] / 'tools' / 'ron_burgundy'
 sys.path.insert(0, str(ROOT))
 import pi_agent
+import dashboard  # noqa: E402
 from dashboard import LocalController
 from navigation import NavigationEngine
 from ron_control import ControlStore
@@ -116,9 +117,8 @@ class HelpAllApply(unittest.TestCase):
         self.assertTrue(conf['help']['enabled'])
         self.assertTrue(ctl.saved)
         self.assertEqual(ctl.reported, [True])
-        # Ron never parks on the Help page any more; it answers Help from the World Map.
-        self.assertIn('World Map', detail)
-        self.assertEqual(ctl.tablet.taps, [])  # nothing is tapped when switching on
+        self.assertIn('not open', detail)
+        self.assertEqual(ctl.tablet.taps, [])  # nothing is tapped without taught buttons
 
     def test_remote_off_and_expired_and_malformed(self):
         conf = {'help': {'enabled': True}, 'calibration': {'buttons': {}}}
@@ -136,7 +136,7 @@ class HelpAllApply(unittest.TestCase):
         ctl = controller(conf, Tab('help'))
         ok, detail = ctl.apply_help_control({'enabled': True, 'expires_utc': self.future()})
         self.assertTrue(ok)
-        self.assertIn('World Map', detail)
+        self.assertIn('Help page is open', detail)
         self.assertEqual(ctl.tablet.backs, 0)
 
 
@@ -277,80 +277,53 @@ class HelpIconWhileNavigating(unittest.TestCase):
         nav.state()
         self.assertEqual(calls, [])
 
-    def test_dashboard_hook_taps_icon_presses_help_all_and_leaves_help_page(self):
-        import dashboard, healer
-        tablet = Tab('world')
-        conf = {'help': {'enabled': True, 'tap': [10, 20]}, 'monitor_enabled': True,
-                'calibration': {'buttons': {}}}
-        ctl = controller(conf, tablet)
-        ctl._last_nav_help = 0.0
-        orig = (healer.active_world_icon, healer.help_all_target)
-        shown = {'help_open': False}
-        real_tap = tablet.tap
+    def test_help_popup_is_always_tapped_whatever_the_switch(self):
+        import healer
+        for enabled in (False, True):
+            tablet = Tab('world')
+            ctl = controller({'help': {'enabled': enabled, 'tap': [10, 20], 'template': 'x'}, 'monitor_enabled': True,
+                              'calibration': {'buttons': {}}}, tablet)
+            ctl._last_nav_help = 0.0
+            orig = healer.active_world_icon
+            healer.active_world_icon = lambda im, cfg: True
+            try:
+                with unittest.mock.patch.object(dashboard.time, 'sleep', lambda _: None):
+                    self.assertTrue(ctl.navigation_help_hook(world()))
+            finally:
+                healer.active_world_icon = orig
+            self.assertEqual(tablet.taps, [(10, 20)])      # the pop-up, and nothing else
+            self.assertEqual(ctl.marks.get('__help_press_count'), '1')
 
-        def tap(x, y):
-            real_tap(x, y)
-            if (x, y) == (10, 20):
-                tablet.shown = 'help'
-            if (x, y) == (600, 1700):
-                tablet.helped = True       # the game greys Help All out once used
-        tablet.tap = tap
-        healer.active_world_icon = lambda im, cfg: True
-        healer.help_all_target = lambda im: ([600, 1700] if tablet.shown == 'help'
-                                             and not getattr(tablet, 'helped', False) else None)
-        try:
-            with unittest.mock.patch.object(dashboard.time, 'sleep', lambda _: None):
-                self.assertTrue(ctl.navigation_help_hook(world()))
-                self.assertFalse(ctl.navigation_help_hook(world()))  # cooldown
-        finally:
-            healer.active_world_icon, healer.help_all_target = orig
-        self.assertIn((10, 20), tablet.taps)
-        self.assertIn((600, 1700), tablet.taps)
-        self.assertEqual(tablet.shown, 'world')
-        self.assertIn(ctl.marks.get('__help_press_count'), ('1', '2'))
-
-    def test_help_all_switch_off_never_touches_help(self):
+    def test_switch_off_fast_step_taps_the_popup_only(self):
         import healer
         tablet = Tab('world')
         ctl = controller({'help': {'enabled': False, 'tap': [10, 20], 'template': 'x'}, 'monitor_enabled': True,
                           'calibration': {'buttons': {}}}, tablet)
-        ctl._last_nav_help = 0.0
         orig = healer.active_world_icon
         healer.active_world_icon = lambda im, cfg: True
         try:
-            self.assertEqual(ctl.fast_help_step(world()), 'disabled')
-            self.assertFalse(ctl.navigation_help_hook(world()))
+            with unittest.mock.patch.object(dashboard.time, 'sleep', lambda _: None):
+                self.assertEqual(ctl.fast_help_step(world()), 'tapped')
         finally:
             healer.active_world_icon = orig
-        self.assertEqual(tablet.taps, [])
+        self.assertEqual(tablet.taps, [(10, 20)])
 
-    def test_switch_on_opens_spams_help_all_and_returns_to_world_map(self):
+    def test_help_all_on_stays_on_the_help_page_and_hammers_the_button(self):
         import healer
-        tablet = Tab('world')
+        tablet = Tab('help')
         ctl = controller({'help': {'enabled': True, 'tap': [10, 20], 'template': 'x'}, 'monitor_enabled': True,
                           'calibration': {'buttons': {}}}, tablet)
-        orig = (healer.active_world_icon, healer.help_all_target)
-        real_tap = tablet.tap
-        presses = {'left': 3}               # three requests waiting, each press helps one
-
-        def tap(x, y):
-            real_tap(x, y)
-            if (x, y) == (10, 20):
-                tablet.shown = 'help'
-            if (x, y) == (600, 1700):
-                presses['left'] -= 1
-        tablet.tap = tap
-        healer.active_world_icon = lambda im, cfg: tablet.shown == 'world'
-        healer.help_all_target = lambda im: ([600, 1700] if tablet.shown == 'help'
-                                             and presses['left'] > 0 else None)
+        orig = healer.help_all_target
+        healer.help_all_target = lambda im: [600, 1700]
         try:
-            with unittest.mock.patch.object(dashboard_time(), 'sleep', lambda _: None):
-                self.assertEqual(ctl.fast_help_step(world()), 'pressed')
+            with unittest.mock.patch.object(dashboard.time, 'sleep', lambda _: None):
+                for _ in range(4):
+                    self.assertEqual(ctl.fast_help_step(), 'pressed')
         finally:
-            healer.active_world_icon, healer.help_all_target = orig
-        self.assertEqual(tablet.taps.count((600, 1700)), 3)   # pressed until nobody was left
-        self.assertEqual(tablet.shown, 'world')               # straight back to the World Map
-        self.assertEqual(ctl.marks.get('__help_press_count'), '3')
+            healer.help_all_target = orig
+        self.assertEqual(tablet.taps.count((600, 1700)), 12)  # three a step, helps or not
+        self.assertEqual(tablet.shown, 'help')                  # never leaves the Help page
+        self.assertEqual(tablet.backs, 0)
 
     def test_nothing_happens_when_monitor_is_off(self):
         ctl = controller({'help': {'enabled': False, 'tap': [1, 2]}, 'monitor_enabled': False}, Tab('world'))

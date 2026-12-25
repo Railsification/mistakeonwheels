@@ -6,7 +6,7 @@ Simulated tablet only: this does not prove behaviour on the real game.
 """
 from __future__ import annotations
 
-__version__ = '1.0.0'
+__version__ = '1.1.0'
 
 import random
 import sys
@@ -81,6 +81,31 @@ class ScreenReading(unittest.TestCase):
             self.assertFalse(screen_state.quit_dialog_visual(shot(other)))
         self.assertFalse(screen_state.quit_dialog_visual(world()))
         self.assertEqual(screen_state.classify_screen('Confirmation Quit game? Cancel Confirm'), 'quit_dialog')
+
+
+class ChatScreen(unittest.TestCase):
+    """Both real winter-UI chat screenshots: the old pixel check missed one and read the other as Mail."""
+    def test_real_chat_screens_are_chat_not_mail(self):
+        for name in ('chat', 'chat_plain'):
+            self.assertEqual(screen_state.recognize_fast(shot(name)), 'chat', name)
+        for name in ('city', 'quit_box'):
+            self.assertNotEqual(screen_state.recognize_fast(shot(name)), 'chat', name)
+
+    def test_send_verifies_the_chat_screen_and_types(self):
+        agent = object.__new__(pi_agent.Agent)
+        tablet = unittest.mock.Mock()
+        tablet.screen.return_value = shot('chat_plain')
+        agent.tablet = tablet
+        nav = NavigationEngine(tablet, sleep=lambda _: None)
+        nav.recover_chat = lambda max_actions=5: True
+        nav.recover_world = lambda max_actions=5: True
+        agent._navigator = lambda: nav
+        agent.profile = lambda kind: {'input_tap': [300, 1840], 'send_tap': [960, 1840]}
+        agent._tap = lambda point: None
+        agent._pause = lambda seconds: None
+        agent.read = lambda kind: 'Ron: Help All is now ON.'
+        self.assertEqual(agent.send_chat('Ron: Help All is now ON.')[0], 'completed')
+        tablet.enter_text.assert_called_once_with('Ron: Help All is now ON.')
 
 
 class GetsHome(unittest.TestCase):

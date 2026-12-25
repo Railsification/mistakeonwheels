@@ -1,7 +1,7 @@
 # tools/ron_burgundy/dashboard.py
 from __future__ import annotations
 
-__version__ = "2.14.1"
+__version__ = "2.15.0"
 
 import base64
 import copy
@@ -1177,9 +1177,17 @@ class LocalController:
         self.journal.mark_run('__help_last_action', 'Help All turned ' + ('ON' if enabled else 'OFF') + ' remotely')
         self.report_capabilities(force=True)
         if not enabled:
-            return True, 'Help All is OFF' + ('' if current else ' (it already was)')
-        # Ron stays on the World Map; Help is answered the moment its icon shows.
-        return True, 'Help All is ON. Ron taps Help as soon as the icon shows on the World Map'
+            note = 'Help All is OFF' + ('' if current else ' (it already was)')
+            from healer import help_panel_visible
+            try:
+                if help_panel_visible(self.tablet.screen()):
+                    self.leave_help_if_open()
+                    note += '; back to the World Map'
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                pass
+            return True, note
+        note = self.ensure_help_panel()
+        return True, 'Help All is ON. ' + note
 
     def help_all_press_target(self, frame):
         """Help All coordinate: auto-detected green button, else the taught button.
@@ -1209,28 +1217,68 @@ class LocalController:
         Acts whenever the monitor is on and the icon was taught. Caller holds
         the dashboard lock. Cooled down so a stuck icon cannot cause tap loops.
         """
-        from healer import active_world_icon, help_all_target, help_panel_visible
+        from healer import active_world_icon
         cfg = self.conf.get('help', {})
-        # The Help All switch turns this on or off. Ron never parks on the Help
-        # page: icon seen -> open -> spam Help All -> straight back to the map.
-        if not self.conf.get('monitor_enabled') or not cfg.get('enabled'):
+        # The World Map help pop-up (two shaking hands) is ALWAYS tapped when seen,
+        # whatever the Help All switch says. Tapping it is the whole job.
+        if not self.conf.get('monitor_enabled'):
             return False
         now = time.monotonic()
-        if now - self._last_nav_help < 15:
+        if now - self._last_nav_help < 4:
             return False
         if not active_world_icon(frame, cfg):
             return False
+        if not self.tap_help_popup(frame):
+            return False
+        self._last_nav_help = now
+        return True
+
+    def tap_help_popup(self, frame) -> bool:
+        """Tap the World Map help pop-up (two shaking hands), never the same pixel twice.
+
+        If the game answers by opening the Alliance Help page, Ron stays there only
+        while Help All is ON; otherwise he backs straight out to the World Map.
+        """
         from healer import green_ring_center
+        cfg = self.conf.get('help', {})
         pos = green_ring_center(frame, cfg) or cfg.get('tap')
         if not (isinstance(pos, list) and len(pos) == 2):
             return False
-        self._last_nav_help = now
-        self.reaction_pause()
+        self.reaction_pause(.4)
         self.tablet.tap(*pos)
-        self.journal.mark_run('__help_last_action', 'Opening Help screen (seen while navigating)')
-        self.spam_help_all()
-        self.leave_help_if_open()
+        self.journal.mark_run('__help_last_pressed_utc', datetime.now(timezone.utc).isoformat())
+        self.journal.mark_run('__help_press_count', str(int(self.journal.run_key('__help_press_count') or 0) + 1))
+        self.journal.mark_run('__help_last_action', 'Help pop-up tapped on the World Map')
+        if not cfg.get('enabled'):
+            time.sleep(.8)
+            self.leave_help_if_open()
         return True
+
+    def smash_help_all(self, frame, presses: int = 3) -> int:
+        """Help All mode: hammer the big Help All button like a person, helps or not.
+
+        Taps the auto-found green button, else the taught Help All button, a few
+        times a second; each tap lands near, never exactly on, the same spot
+        (Tablet.tap jitter) with a slightly different gap.
+        """
+        import random
+        pressed = 0
+        shot = frame
+        for i in range(presses):
+            target = self.help_all_press_target(shot)
+            if not target:
+                break
+            self.tablet.tap(*target)
+            pressed += 1
+            time.sleep(random.uniform(.12, .32))
+            if i + 1 < presses:
+                shot = self.tablet.screen()
+        if pressed:
+            self.journal.mark_run('__help_last_pressed_utc', datetime.now(timezone.utc).isoformat())
+            self.journal.mark_run('__help_press_count', str(int(self.journal.run_key('__help_press_count') or 0) + pressed))
+            if self.journal.run_key('__help_last_action') != 'Help All: hammering the Help All button':
+                self.journal.mark_run('__help_last_action', 'Help All: hammering the Help All button')
+        return pressed
 
     def leave_help_if_open(self) -> bool:
         """Back out of the Help page only when the cheap pixel check says it is open."""
@@ -1400,28 +1448,22 @@ class LocalController:
             return 'disabled'
         if frame is None:
             frame = self.tablet.screen()
-        if not cfg.get('enabled'):
-            # Help All switch OFF: Ron does not touch Help at all.
+        if cfg.get('enabled') and help_panel_visible(frame):
+            # Help All mode: stay on the Alliance Help page and keep smashing.
+            return 'pressed' if self.smash_help_all(frame) else 'waiting'
+        if cfg.get('template') and active_world_icon(frame, cfg):
+            # The help pop-up is always tapped, Help All switch on or off.
+            return 'tapped' if self.tap_help_popup(frame) else 'uncalibrated'
+        if cfg.get('enabled'):
+            # Help All ON but not on the Help page: go back to it (throttled).
+            now = time.monotonic()
+            if now - getattr(self, '_last_help_reopen', 0.0) >= 20:
+                self._last_help_reopen = now
+                note = self.ensure_help_panel()
+                self.journal.mark_run('__help_last_action', note[:120])
+            return 'reopening'
+        if not cfg.get('template'):
             return 'disabled'
-        if help_panel_visible(frame):
-            # On the Help page (Ron opened it, or someone left it open): spam
-            # Help All until nothing is left, then straight back to the map.
-            pressed = self.spam_help_all(first=frame)
-            self.leave_help_if_open()
-            if not pressed and self.journal.run_key('__help_last_action') != 'Help page: nothing to help; back to World Map':
-                self.journal.mark_run('__help_last_action', 'Help page: nothing to help; back to World Map')
-            return 'pressed' if pressed else 'waiting'
-        if active_world_icon(frame, cfg):
-            from healer import green_ring_center
-            pos = green_ring_center(frame, cfg) or cfg.get('tap')
-            if not isinstance(pos, list) or len(pos) != 2:
-                return 'uncalibrated'
-            self.reaction_pause(.4)
-            self.tablet.tap(*pos)
-            self.journal.mark_run('__help_last_action', 'Opening Help screen')
-            pressed = self.spam_help_all()
-            self.leave_help_if_open()
-            return 'pressed' if pressed else 'opened'
         state = recognize_fast(frame)
         if state == 'world':
             self._note_help_state(frame, cfg, 'world')
@@ -1671,8 +1713,12 @@ class LocalController:
                             finally:
                                 self._preemptible = False
                                 self._preempt.clear()
-                            # Help All no longer parks on the Help page, so nothing is
-                            # reopened after a job; the World Map watcher answers Help.
+                            if (reopen_help_after and self.conf.get('help', {}).get('enabled')
+                                    and kind != 'help_control'):
+                                try:
+                                    detail = (detail + ' | ' if detail else '') + self.ensure_help_panel()
+                                except Exception:
+                                    LOG.exception('Could not resume Help All after %s', kind)
                             if preempted:
                                 # Help was urgent: run this scan again right after it.
                                 self.control.job_status(ident, 'queued')
@@ -1688,10 +1734,10 @@ class LocalController:
                                     self.control.job_status(ident, 'completed', detail or 'Check completed')
                         tick_due = (time.monotonic() - getattr(self, '_last_agent_tick', 0.0)
                                     >= max(1, self.conf.get('poll_seconds', 9)))
-                        if not holdoff and tick_due:
+                        if not healer_only and not holdoff and tick_due:
                             # Background checks (calendar, mail, task list, chat every
-                            # 4-6 min) run with Help All on too: Ron now stays on the World
-                            # Map, and a Help icon pre-empts any running check.
+                            # 4-6 min) run only while Help All is OFF. Help All keeps the
+                            # tablet on the Help page; only Discord jobs run then.
                             self._last_agent_tick = time.monotonic()
                             self.tablet.preempt_thread = threading.get_ident()
                             self._preemptible = True
@@ -1824,7 +1870,7 @@ function switchRow(box,title,desc,on,label,fn){
 function drawSwitches(s){
  let box=document.getElementById('switches');box.replaceChildren();let h=s.healer||{};
  switchRow(box,'Monitor','Master switch. Nothing runs on the tablet (scans, chat sending, Help All) while this is OFF.',!!s.monitor,s.monitor?'Turn OFF':'Turn ON',toggle);
- switchRow(box,'Help All','Ron stays on the World Map. The moment the Help icon shows he taps it, presses Help All several times a second until everyone is helped, then goes straight back to the map. OFF: Ron does not touch Help.',!!h.enabled,h.enabled?'Turn OFF':'Turn ON',()=>helptoggle(!h.enabled));
+ switchRow(box,'Help All','ON: Ron sits on the Alliance Help page and hammers the Help All button several times a second, helps or not; background checks pause. Turn it OFF from Discord (!ron helpall off) so he never leaves the page. The World Map help pop-up (two shaking hands) is always tapped, ON or OFF.',!!h.enabled,h.enabled?'Turn OFF':'Turn ON',()=>helptoggle(!h.enabled));
  switchRow(box,'Rescue mode','Backup that gets the tablet back to the World Map if Ron is stuck, and posts each step in Discord. OFF unless you turn it on (here or !ron rescue on).',!!s.rescue,s.rescue?'Turn OFF':'Turn ON',()=>run(async()=>api('rescue_enable',{enabled:!s.rescue})));
  let w=(s.world_chat_preview||{}).enabled;
  switchRow(box,'Read World Map chat strip','Lets Ron see !ron commands typed in alliance chat without opening chat.',!!w,w?'Turn OFF':'Turn ON',()=>run(async()=>api('world_chat_enable',{enabled:!w})));

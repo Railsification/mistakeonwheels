@@ -1,7 +1,7 @@
 # tools/ron_burgundy/screen_state.py
 from __future__ import annotations
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 import re
 from typing import Optional
@@ -125,6 +125,31 @@ def _dimmed(image) -> bool:
     w, h = image.size
     top = image.convert("RGB").crop((0, 0, w, h * 35 // 100)).resize((60, 40))
     return sum(ImageStat.Stat(top).mean) / 3 < 100
+
+
+def chat_screen_visual(image: Optional[Image.Image]) -> bool:
+    """Alliance/World chat: dark navy title bar, bluish text box and grey Send at the bottom.
+
+    Measured on real winter-UI chat screenshots, where the older tab-colour check
+    fails and the chat even passed for Mail (so Ron backed out of chat).
+    """
+    if image is None or not hasattr(image, "size"):
+        return False
+    w, h = image.size
+    if w < 300 or h < 500 or not .53 <= w / h <= .75:
+        return False
+    navy = _share(image, ((.3, .6), (.01, .05)), lambda r, g, b: r < 45 and g < 100 and b > 40 and b > r + 20)
+    box = _share(image, ((.12, .50), (.945, .965)), lambda r, g, b: b > 140 and b >= r + 12 and r > 95)
+    send = _share(image, ((.74, .86), (.945, .965)),
+                  lambda r, g, b: abs(r - b) < 30 and abs(r - g) < 25 and 45 < r < 175)
+    if not (navy > .6 and box > .5 and send > .5):
+        return False
+    # Only the Alliance tab (middle of World / Alliance / Personal) counts: the
+    # selected tab is clearly brighter than the other two (even on a dimmed frame).
+    def light(x):
+        return sum(sum(_sample(image, x, y)) for y in (.07, .08)) / 6
+    left, mid, right = light(.2), light(.5), light(.8)
+    return mid > 1.25 * left and mid > 1.25 * right
 
 
 def quit_dialog_visual(image: Optional[Image.Image]) -> bool:
@@ -344,6 +369,8 @@ def recognize_fast(image: Image.Image, context: str = "") -> str | None:
     visual_chat = _visual_chat_state(image)
     if visual_chat:
         return visual_chat
+    if chat_screen_visual(image):
+        return "chat"
     if _visual_world_state(image):
         return "world"
     if _visual_mail_state(image):
