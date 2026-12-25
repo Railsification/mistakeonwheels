@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.6.0'
+__version__ = '1.6.1'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -1191,6 +1191,7 @@ class MapScanTests(RonCogTests):
             finally:
                 await runner.cleanup()
         self.assertEqual(asyncio.run(go()), 401)
+        posted = [p for p in posted if 'scanner updated to' not in p[0]]
         self.assertEqual(len(posted), 1)                      # one message, nothing along the way
         import io, zipfile
         with zipfile.ZipFile(io.BytesIO(posted[0][1].fp.read())) as z:

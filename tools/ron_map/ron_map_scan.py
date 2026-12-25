@@ -66,7 +66,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.23.0'
+__version__ = '1.24.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1062,28 +1062,49 @@ class Scan:
                        [('What Ron was looking at', self.rgb)])
         self.scrolled = True
         self.off = self.measure()
-        # Zoom out a step at a time while HotBot still reads banner names, then keep the last good step.
-        best, steps = 0, 0
-        for step in range(8):
-            got = self.where_now()
-            if got is None:
+        # Find the zoom on a spot known to have banners in view, not wherever Ron's own city is.
+        best, best_step = 0, 0
+        for spot in BANNER_SPOTS:
+            self.report(f'Going to {spot[0]}:{spot[1]}, where banners were seen')
+            if self.reach(spot, 80) is None:
+                self.report(f'Could not get to {spot[0]}:{spot[1]}')
+                continue
+            step = 0
+            for step in range(10):
+                got = self.where_now()
+                if got is None:
+                    self.report(f'Zoom step {step}: the map coordinates stopped showing')
+                    break
+                reply = read(self.rgb, got, self.off) or {}
+                n = int(reply.get('labels', 0))
+                self.report(f'Zoom step {step} at {got[0]}:{got[1]}: {n} names, {reply.get("words", "?")} words '
+                            f'({reply.get("sample", "")})')
+                if n > best:
+                    best, best_step = n, step
+                elif best and n < best / 2:
+                    break
+                if not self.t.zoom(True):
+                    break
+                self.sleep(1.3)
+                if self.where_now() is None:
+                    self.report(f'Zoom step {step + 1}: the map coordinates stopped showing')
+                    step += 1
+                    break
+                self.off = self.measure()
+                self.reach(spot, 20)
+            if best:
+                for _ in range(step - best_step):
+                    self.t.zoom(False)
+                    self.sleep(1)
                 break
-            n = int((read(self.rgb, got, self.off) or {}).get('labels', 0))
-            self.report(f'Zoom step {step}: {n} names read')
-            if n:
-                best, steps = max(best, n), step
-            elif best:
-                break
-            if not self.t.zoom(True):
-                break
-            self.sleep(1.2)
+            for _ in range(step):
+                self.t.zoom(False)
+                self.sleep(.8)
             self.off = self.measure()
-        for _ in range(step - steps):
-            self.t.zoom(False)
-            self.sleep(1)
         if not best:
             raise Lost('HotBot could not read any banner names at any zoom' + self.story(),
                        [('What Ron was looking at', self.rgb)])
+        self.report(f'Using zoom step {best_step}: {best} names read there')
         self.off = self.measure()
         targets = sweep_targets(cells, self.off, self.rgb.shape)
         self.report(f'Sweeping {len(targets)} views')
@@ -1120,6 +1141,7 @@ class Scan:
         h, w = self.rgb.shape[:2]
         x, y = w * random.uniform(.47, .53), h * random.uniform(.47, .53)
         self.t.swipe(x, y, x - dx, y - dy, random.randint(380, 520))
+        self.moves += 1
         self.sleep(random.uniform(.7, .9))
 
     def measure(self):
@@ -1144,10 +1166,10 @@ class Scan:
         m, *_ = np.linalg.lstsq(np.array(rows, float), np.array(cols, float), rcond=None)
         return m.T.tolist()                  # tiles = off @ pixels
 
-    def reach(self, t):
+    def reach(self, t, tries=6):
         """Bring tile t to the middle of the screen, near enough that the view covers its square."""
         inv = np.linalg.inv(np.array(self.off))
-        for _ in range(6):
+        for _ in range(tries):
             got = self.where_now()
             if got is None:
                 self.drag(random.uniform(-40, 40), random.uniform(-40, 40))
@@ -1638,6 +1660,7 @@ class Scan:
 
 # ---- pictures -------------------------------------------------------------------------------
 
+BANNER_SPOTS = ((491, 488), (494, 507), (742, 421))   # APX banners in view here on 19 Dec
 USABLE = (.06, .14, .94, .80)     # the part of the screen clear of the game's bars and buttons, as fractions
 
 

@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.14.0'
+__version__ = '1.14.1'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,7 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.14.1: banner sweep runs again once (its first run hit the 96 KB upload limit); HotBot reports the words it saw on each view.
 v1.14.0: Ron Pi on GitHub with automatic releases. Rescue mode is OFF unless turned on (`!ron rescue on|off|status`
 or the Pi dashboard switch); the scanner only rescues when it is on. Map scans run only when asked (no automatic
 banner sweep, no automatic retry when the scanner updates). Full chat check every 5 minutes (saved 2-minute
@@ -124,7 +125,7 @@ MAP_NODE_ROUTE = [
  [[171, 250], [237, 262], [290, 300], [320, 325]], [[143, 430], [143, 520]],
 ]
 MAP_BANNER_DATA = 'ron_map_banners.json'
-MAP_BANNER_TAG = 'sweep-1'                 # the banner sweep runs by itself once for each tag
+MAP_BANNER_TAG = 'sweep-2'                 # the banner sweep runs by itself once for each tag
 MAP_LABEL_LIFT = .035                      # a name sits this far (share of screen height) below its banner
 
 
@@ -180,7 +181,7 @@ def read_view(data):
  import numpy as np
  img = Image.open(io.BytesIO(data)).convert('RGB')
  a = np.asarray(img)
- found = []
+ found, seen = [], []
  gray = img.convert('L')
  passes = ((gray.resize((int(img.width * 1.5), int(img.height * 1.5))), 1.5),     # reads most names
            (Image.fromarray(255 - a[:, :, 0]), 1.0),                              # yellow and white names
@@ -189,10 +190,11 @@ def read_view(data):
   d = pytesseract.image_to_data(pic, config='--psm 11', output_type=pytesseract.Output.DICT)
   words = [{'text': t, 'left': l / k, 'top': tp / k, 'width': w / k, 'height': h / k}
            for t, l, tp, w, h in zip(d['text'], d['left'], d['top'], d['width'], d['height']) if str(t).strip()]
+  seen += [v['text'] for v in words if len(v['text']) > 3 and v['text'] not in seen]
   for f in parse_labels(words):
    if not any(g[1] == f[1] and abs(g[2] - f[2]) < 60 and abs(g[3] - f[3]) < 25 for g in found):
     found.append(f)
- return found, img.size
+ return found, img.size, seen
 
 
 def merge_labels(items, found, at, off, size):
@@ -2612,7 +2614,8 @@ class RonBurgundyCog(commands.Cog):
    if not m.get('id') or q.get('id') != m['id'] or m.get('state') not in ('queued', 'running'):
     return web.json_response({'stop': True, 'labels': 0})
   try:
-   found, size = await asyncio.get_running_loop().run_in_executor(None, read_view, data)
+   got = await asyncio.get_running_loop().run_in_executor(None, read_view, data)
+   found, size, seen = got[0], got[1], (got[2] if len(got) > 2 else [])
   except Exception as exc:
    err('Ron banner sweep: could not read a view: ' + type(exc).__name__)
    return web.json_response({'labels': 0, 'total': 0})
@@ -2623,7 +2626,8 @@ class RonBurgundyCog(commands.Cog):
    n = merge_labels(b['items'], found, at, off, size)
    save_global_json(MAP_BANNER_DATA, b)
    total = sum(1 for it in b['items'] if it[1] == 'Banner')
-  return web.json_response({'labels': n, 'total': total})
+  sample = ' '.join(re.sub(r'[^\w\[\]:]', '', t) for t in seen[:8])[:120]
+  return web.json_response({'labels': n, 'total': total, 'words': len(seen), 'sample': sample})
 
  async def rescue(self, request):
   """The Pi's rescue watchdog says what it did to get the tablet back home."""
