@@ -1,6 +1,7 @@
 # cogs/community/birthdays.py
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 
 import discord
@@ -9,14 +10,15 @@ from discord.ext import commands, tasks
 
 from core import birthdays as store
 from core.command_scope import bind_public_cog, public_guild_ids
-from core.logger import log_cmd, warn
+from core.logger import log_cmd, ok, warn
 from core.settings import SettingsManager
 from core.utils import ensure_deferred
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 FEATURE_KEY = "birthday"
 CHECK_EVERY_MINUTES = 5
+SEED_VARIABLE = "BIRTHDAY_SEED"  # Private starting list, kept out of the public repo.
 MAX_LIST_LENGTH = 3900
 
 MONTH_CHOICES = [
@@ -202,6 +204,35 @@ class BirthdaysCog(commands.Cog):
         else:
             await self._reply(interaction, f"No birthday saved for {target.mention}.")
 
+    # ---------- starting list ----------
+
+    @staticmethod
+    def _match_member(guild: discord.Guild, who: str) -> discord.Member | None:
+        if who.isdigit():
+            return guild.get_member(int(who))
+        wanted = who.casefold()
+        people = [
+            (member, [n.casefold() for n in (member.display_name, member.global_name, member.name) if n])
+            for member in guild.members
+            if not member.bot
+        ]
+        exact = [member for member, names in people if wanted in names]
+        partial = [member for member, names in people if any(wanted in name for name in names)]
+        found = exact or partial
+        return found[0] if len(found) == 1 else None
+
+    def load_seed(self) -> None:
+        for who, day, month in store.parse_seed(os.getenv(SEED_VARIABLE, "")):
+            for guild_id in public_guild_ids(self.bot):
+                guild = self.bot.get_guild(guild_id)
+                if guild is None:
+                    continue
+                member = self._match_member(guild, who)
+                if member is None:
+                    warn(f"Birthday list: no single match for {who} in {guild.name}")
+                elif store.apply_seed(guild_id, who, member.id, day, month, member.display_name):
+                    ok(f"Birthday list: saved {member.display_name} ({member.name}) in {guild.name}")
+
     # ---------- announcements ----------
 
     async def _still_here(self, guild: discord.Guild, user_id: int) -> bool:
@@ -255,6 +286,10 @@ class BirthdaysCog(commands.Cog):
     @announce_loop.before_loop
     async def _before_announce(self) -> None:
         await self.bot.wait_until_ready()
+        try:
+            self.load_seed()
+        except Exception as exc:  # A bad list must not stop the daily posts.
+            warn(f"Birthday list could not be loaded: {exc!r}")
 
 
 async def setup(bot: commands.Bot):

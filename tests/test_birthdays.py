@@ -10,7 +10,7 @@ from datetime import date
 from pathlib import Path
 from unittest import mock
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -99,6 +99,22 @@ class Storage(TempData):
         with self.assertRaises(store.BirthdayStorageError):
             store.set_birthday(GUILD, 1, 7, 3, "Astra")
         self.assertEqual(path.read_text(encoding="utf-8"), "{broken")
+
+    def test_seed_parsing(self):
+        self.assertEqual(
+            store.parse_seed(" 5=7/3 ;Some One=29/2;bad;x=31/4;=1/1;y=a/b;"),
+            [("5", 7, 3), ("Some One", 29, 2)],
+        )
+        self.assertEqual(store.parse_seed(""), [])
+
+    def test_seed_never_overrides_or_restores(self):
+        store.set_birthday(GUILD, 1, 7, 3, "Own")
+        self.assertFalse(store.apply_seed(GUILD, "a", 1, 1, 1, "Seed"))
+        self.assertEqual(store.get_birthday(GUILD, 1)["month"], 3)
+        self.assertTrue(store.apply_seed(GUILD, "b", 2, 1, 1, "Seed"))
+        store.remove_birthday(GUILD, 2)
+        self.assertFalse(store.apply_seed(GUILD, "b", 2, 1, 1, "Seed"))
+        self.assertIsNone(store.get_birthday(GUILD, 2))
 
     def test_upcoming_order(self):
         store.set_birthday(GUILD, 1, 1, 1, "Jan")
@@ -204,6 +220,18 @@ class Cog(TempData, unittest.IsolatedAsyncioTestCase):
             side_effect=discord.NotFound(mock.MagicMock(status=404, reason="x"), "x"))
         await self.cog.announce_guild(guild)
         channel.send.assert_not_awaited()
+
+    async def test_seed_matches_members(self):
+        def person(uid, name):
+            return types.SimpleNamespace(id=uid, name=name, global_name=None, display_name=name, bot=False)
+
+        people = [person(1, "Neeko *"), person(2, "Sam A"), person(3, "Sam B"), person(4, "Four")]
+        guild = types.SimpleNamespace(
+            name="G", members=people, get_member=lambda uid: next((p for p in people if p.id == uid), None))
+        self.bot.get_guild = lambda gid: guild if gid == GUILD else None
+        with mock.patch.dict("os.environ", {"BIRTHDAY_SEED": "neeko=7/3;sam=1/1;4=2/2;99=3/3"}):
+            self.cog.load_seed()
+        self.assertEqual(set(store.load_birthdays(GUILD)["birthdays"]), {"1", "4"})
 
     async def test_list_and_remove(self):
         store.set_birthday(GUILD, 1, 7, 3, "Astra")

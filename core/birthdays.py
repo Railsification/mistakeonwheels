@@ -3,7 +3,8 @@
 
 Saved per server in data/guilds/<guild_id>/birthdays.json:
     {"birthdays": {"<user_id>": {"day": 7, "month": 3, "name": "Astra"}},
-     "announced": {"<user_id>": "2027-03-07"}}
+     "announced": {"<user_id>": "2027-03-07"},
+     "seeded": ["<BIRTHDAY_SEED entry already loaded>"]}
 """
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ from typing import Any
 
 from .storage import guild_json_path, load_guild_json, save_guild_json
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 BIRTHDAYS_FILENAME = "birthdays.json"
 MONTHS = tuple(calendar.month_name)[1:]
@@ -46,6 +47,33 @@ def days_until(day: int, month: int, today: date) -> int:
     return (upcoming - today).days
 
 
+def parse_seed(raw: str) -> list[tuple[str, int, int]]:
+    """Read "<user id or name>=<day>/<month>; ..." and skip entries that make no sense."""
+    entries = []
+    for part in (raw or "").split(";"):
+        who, _, when = part.rpartition("=")
+        day, _, month = when.partition("/")
+        who = who.strip()
+        if not who or not day.strip().isdigit() or not month.strip().isdigit():
+            continue
+        if valid_day_month(int(day), int(month)):
+            entries.append((who, int(day), int(month)))
+    return entries
+
+
+def apply_seed(guild_id: int, who: str, user_id: int, day: int, month: int, name: str) -> bool:
+    """Load one starting entry, once. Never replaces a saved date or restores a removed one."""
+    data = load_birthdays(guild_id)
+    if who in data["seeded"]:
+        return False
+    data["seeded"].append(who)
+    added = str(user_id) not in data["birthdays"]
+    if added:
+        data["birthdays"][str(user_id)] = {"day": day, "month": month, "name": name}
+    save_guild_json(guild_id, BIRTHDAYS_FILENAME, data)
+    return added
+
+
 def load_birthdays(guild_id: int) -> dict[str, dict[str, Any]]:
     raw = load_guild_json(guild_id, BIRTHDAYS_FILENAME, None)
     if raw is None and guild_json_path(guild_id, BIRTHDAYS_FILENAME).exists():
@@ -53,9 +81,11 @@ def load_birthdays(guild_id: int) -> dict[str, dict[str, Any]]:
     raw = raw if isinstance(raw, dict) else {}
     people = raw.get("birthdays")
     announced = raw.get("announced")
+    seeded = raw.get("seeded")
     return {
         "birthdays": people if isinstance(people, dict) else {},
         "announced": announced if isinstance(announced, dict) else {},
+        "seeded": seeded if isinstance(seeded, list) else [],
     }
 
 
