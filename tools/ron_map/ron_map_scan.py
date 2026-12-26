@@ -68,7 +68,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.25.4'
+__version__ = '1.25.5'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1158,7 +1158,7 @@ class Scan:
     def beat(self):
         """Long moves and waits send a line every 2 minutes, so HotBot never takes the quiet for a hang."""
         if self.clock() - self.said > BEAT_SECONDS:
-            self.report(self.doing)
+            self.report(self.doing or 'Moving across the map')
 
     def wait_for_map(self):
         """Ron's monitor may be using the tablet for Help. Wait up to 5 minutes for the map to come back."""
@@ -1185,7 +1185,7 @@ class Scan:
     def drag(self, dx, dy):
         """Move the camera by (dx, dy) screen pixels: the finger drags the map the other way."""
         h, w = self.rgb.shape[:2]
-        x, y = w * random.uniform(.47, .53) + dx / 2, h * random.uniform(.47, .53) + dy / 2   # centred on the screen
+        x, y = w * random.uniform(.47, .53), h * random.uniform(.47, .53)
         self.t.swipe(x, y, x - dx, y - dy, random.randint(380, 520))
         self.moves += 1
         self.px_since = getattr(self, 'px_since', np.zeros(2)) + (dx, dy)
@@ -1246,7 +1246,7 @@ class Scan:
         h, w = self.rgb.shape[:2]
         if self.here is None and self.where_now() is None:
             return None
-        per = max(1.0, min(np.abs(m @ np.array([.6 * w, 0])).max(), np.abs(m @ np.array([0, .45 * h])).max()))
+        per = max(1.0, min(np.abs(m @ np.array([.34 * w, 0])).max(), np.abs(m @ np.array([0, .26 * h])).max()))
         tries = max(tries, int(np.abs(np.array(t, float) - np.array(self.here, float)).max() / per) + 3)
         for k in range(tries):
             self.beat()
@@ -1254,7 +1254,7 @@ class Scan:
             if np.abs(gap).max() <= 4 and k:
                 return self.here
             px = inv @ gap
-            f = min(1.0, .6 * w / max(1e-6, abs(px[0])), .45 * h / max(1e-6, abs(px[1])))
+            f = min(1.0, .34 * w / max(1e-6, abs(px[0])), .26 * h / max(1e-6, abs(px[1])))   # longer drags do not move the map as far
             self.drag(px[0] * f, px[1] * f)
             est = np.array(self.here, float) + m @ (px * f)
             if f < 1.0 and k % 2 == 0:      # part way on a long move: trust every other drag
