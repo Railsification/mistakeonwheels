@@ -68,7 +68,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.25.0'
+__version__ = '1.25.1'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1975,6 +1975,7 @@ def do_job(hot, ident, tablet=None, sleep=time.sleep, route=None, cells=None):
     bundle.unlink(missing_ok=True)
 
     def report(text):
+        ALIVE[0] = time.monotonic()
         say(text)
         if hot.status(ident, 'running', text).get('stop'):
             raise Stopped
@@ -2293,8 +2294,23 @@ class Rescue:
             tablet.close()
 
 
+ALIVE = [time.monotonic()]      # last time a scan reported; 0 when no scan is running
+STUCK_SECONDS = 15 * 60
+
+
+def watchdog():
+    """A scan that stops reporting is stuck somewhere: leave, and systemd starts a fresh scanner."""
+    while True:
+        time.sleep(60)
+        if ALIVE[0] and time.monotonic() - ALIVE[0] > STUCK_SECONDS:
+            say('scan stuck for 15 minutes, restarting the scanner')
+            os._exit(3)
+
+
 def main():
     hot, checked, fault = HotBot(), 0.0, ''
+    ALIVE[0] = 0
+    threading.Thread(target=watchdog, daemon=True).start()
     rescue = Rescue(hot)
     say('ron-map-scan', __version__)
     while True:
@@ -2308,7 +2324,11 @@ def main():
                 checked = time.time()
                 update()
             if job:
-                ended = do_job(hot, job['id'], route=job.get('route'), cells=job.get('cells'))
+                ALIVE[0] = time.monotonic()
+                try:
+                    ended = do_job(hot, job['id'], route=job.get('route'), cells=job.get('cells'))
+                finally:
+                    ALIVE[0] = 0
                 checked = 0.0   # a fix may be waiting on GitHub
                 if ended == 'lost' and hot.rescue_on:
                     try:
