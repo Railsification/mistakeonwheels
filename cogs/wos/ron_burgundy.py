@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.14.1'
+__version__ = '1.15.0'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,8 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.15.0: banner sweep resumes: HotBot keeps the banners and the 10-tile cells already covered until a sweep
+finishes, sends only the cells left, and posts banners.json even when a run stops part way.
 v1.14.1: banner sweep runs again once (its first run hit the 96 KB upload limit); HotBot reports the words it saw on each view.
 v1.14.0: Ron Pi on GitHub with automatic releases. Rescue mode is OFF unless turned on (`!ron rescue on|off|status`
 or the Pi dashboard switch); the scanner only rescues when it is on. Map scans run only when asked (no automatic
@@ -217,6 +219,45 @@ def merge_labels(items, found, at, off, size):
   else:
    items.append([tag, kind, x, y, 1, {tag: 1}])
  return len(found)
+
+
+MAP_USABLE = (.06, .14, .94, .80)          # same as the scanner's USABLE
+
+
+def covered_cells(at, off, size, cell=10):
+ """10-tile cells whose middle was inside the usable part of one view."""
+ import numpy as np
+ w, h = size
+ m = np.array(off, float)
+ try:
+  inv = np.linalg.inv(m)
+ except np.linalg.LinAlgError:
+  return set()
+ x0, y0, x1, y1 = MAP_USABLE
+ corners = [m @ np.array([x * w - w / 2, y * h - h / 2]) + np.array(at) for x in (x0, x1) for y in (y0, y1)]
+ lo, hi = np.min(corners, 0), np.max(corners, 0)
+ out = set()
+ for cy in range(max(0, int(lo[1] // cell)), min(119, int(hi[1] // cell)) + 1):
+  for cx in range(max(0, int(lo[0] // cell)), min(119, int(hi[0] // cell)) + 1):
+   px = inv @ (np.array([(cx + .5) * cell, (cy + .5) * cell]) - np.array(at)) + np.array([w / 2, h / 2])
+   if x0 * w <= px[0] <= x1 * w and y0 * h <= px[1] <= y1 * h:
+    out.add(f'{cx},{cy}')
+ return out
+
+
+def cells_left(runs, done):
+ """Land cell runs [[row, first, last]] without the cells in done ('x,y' strings)."""
+ out = []
+ for row, a, b in runs:
+  start = None
+  for c in range(a, b + 2):
+   keep = c <= b and f'{c},{row}' not in done
+   if keep and start is None:
+    start = c
+   if not keep and start is not None:
+    out.append([row, start, c - 1])
+    start = None
+ return out
 
 
 def banners_file(items, made):
@@ -2576,7 +2617,9 @@ class RonBurgundyCog(commands.Cog):
    if job and m.get('kind') == 'nodes':
     job['route'] = MAP_NODE_ROUTE
    if job and m.get('kind') == 'banners':
-    job['cells'] = self._map_cells()
+    b = load_global_json(MAP_BANNER_DATA, {})
+    done = set(b.get('covered', [])) if isinstance(b, dict) and not b.get('complete') else set()
+    job['cells'] = cells_left(self._map_cells(), done) or self._map_cells()
   if announced:
    await self._deliver_pending()
   return web.json_response({'job': job, 'latest': self._map_latest(), 'rescue': self._rescue_on()})
@@ -2621,9 +2664,11 @@ class RonBurgundyCog(commands.Cog):
    return web.json_response({'labels': 0, 'total': 0})
   async with self._lock:
    b = load_global_json(MAP_BANNER_DATA, {})
-   if not isinstance(b, dict) or b.get('scan') != m['id']:
-    b = {'scan': m['id'], 'items': []}
+   if not isinstance(b, dict) or b.get('complete') or 'items' not in b:
+    b = {'scan': m['id'], 'items': [], 'covered': []}
+   b['scan'] = m['id']
    n = merge_labels(b['items'], found, at, off, size)
+   b['covered'] = sorted(set(b.get('covered', [])) | covered_cells(at, off, size))
    save_global_json(MAP_BANNER_DATA, b)
    total = sum(1 for it in b['items'] if it[1] == 'Banner')
   sample = ' '.join(re.sub(r'[^\w\[\]:]', '', t) for t in seen[:8])[:120]
@@ -2869,9 +2914,17 @@ class RonBurgundyCog(commands.Cog):
     message = (m['guild_id'], m['channel_id'],
                head.get(m['state'], '**Map scan failed.** ') + ('' if m['state'] == 'stopped' else m['detail']))
     z = m.get('zip') or {}
-    if m.get('kind') == 'banners' and m['state'] == 'completed':
+    if m.get('kind') == 'banners' and m['state'] in ('completed', 'failed', 'stopped', 'lost'):
      b = load_global_json(MAP_BANNER_DATA, {})
-     if isinstance(b, dict) and b.get('scan') == m['id']:
+     if isinstance(b, dict) and b.get('scan') == m['id'] and b.get('items'):
+      left = cells_left(self._map_cells(), set(b.get('covered', [])))
+      cells = sum(r[2] - r[1] + 1 for r in self._map_cells()) or 1
+      if not left or (m['state'] == 'completed' and sum(r[2] - r[1] + 1 for r in left) < .03 * cells):
+       b['complete'] = True
+       save_global_json(MAP_BANNER_DATA, b)
+      else:
+       message = (message[0], message[1], message[2] + f"\nPart done: {sum(r[2] - r[1] + 1 for r in left)} cells left. "
+                  "Send `!ron map banners` again to carry on from here.")
       message += ({'banners': banners_file(b.get('items', []), utcnow())},)
     elif z.get('ready') and m['state'] != 'stopped':
      message += (z,)

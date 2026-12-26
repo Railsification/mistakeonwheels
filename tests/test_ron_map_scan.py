@@ -657,7 +657,7 @@ class BannerSweepPlanTests(unittest.TestCase):
         off = [[.02, .02], [-.02, .02]]           # tiles from screen pixels, turned 45 degrees like the game
         pts = scan.sweep_targets([[50, 50, 52]], off, (1920, 1200, 3))
         self.assertTrue(pts)
-        self.assertTrue(all(450 < x < 560 and 450 < y < 560 for x, y in pts))
+        self.assertTrue(all(400 < x < 620 and 400 < y < 620 for x, y in pts))
         self.assertEqual(scan.sweep_targets([], off, (1920, 1200, 3)), [])
 
 

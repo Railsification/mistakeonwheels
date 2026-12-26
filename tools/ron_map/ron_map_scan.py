@@ -68,7 +68,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.24.1'
+__version__ = '1.25.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -76,6 +76,7 @@ CONFIG_DIR = Path(os.environ.get('RON_CONFIG_DIR', '/etc/ron-burgundy'))
 GAME = 'com.gof.global'
 MAX_FRAMES = 5000
 MAX_SECONDS = 3 * 60 * 60
+SWEEP_SECONDS = 10 * 60 * 60    # the banner sweep resumes where it stopped, so it may run long
 MAP_SIZE = 1199              # X and Y both run from 0 to this
 ZIP_ROOM = 180 * 1024 * 1024
 ZIP_PART = 6 * 1024 * 1024
@@ -1108,7 +1109,7 @@ class Scan:
                        [('What Ron was looking at', self.rgb)])
         self.report(f'Using zoom step {best_step}: {best} names read there')
         self.off = self.measure()
-        targets = sweep_targets(cells, self.off, self.rgb.shape)
+        targets = sweep_targets(cells, self.off, self.rgb.shape, here=self.here)
         self.report(f'Sweeping {len(targets)} views')
         seen, missed, last = 0, 0, {}
         work = queue.Queue(maxsize=6)
@@ -1127,21 +1128,33 @@ class Scan:
         helper = threading.Thread(target=sender, daemon=True)
         helper.start()
         for n, t in enumerate(targets):
-            if time.time() - self.began > MAX_SECONDS:
+            if time.time() - self.began > SWEEP_SECONDS:
                 self.report('Out of time, stopping the sweep here')
                 break
-            if self.go_to_tile(t) is None:
+            if self.go_to_tile(t) is None and not self.wait_for_map():
                 missed += 1
                 if missed > 25 and missed > n // 4:
                     raise Lost('Ron kept losing his place on the map' + self.story(),
                                [('What Ron was looking at', self.rgb)])
                 continue
-            work.put((self.rgb.copy(), self.here, [list(r) for r in self.off]))
+            try:
+                work.put((self.rgb.copy(), self.here, [list(r) for r in self.off]), timeout=20)
+            except queue.Full:              # HotBot is slow: skip this view, the next run picks the cell up
+                say('view skipped, HotBot busy')
             if n % 10 == 0:
                 self.report(f'View {n + 1} of {len(targets)}, {seen} names read, {last.get("total", 0)} banners so far')
         work.put(None)
         helper.join(timeout=600)
         return seen
+
+    def wait_for_map(self):
+        """Ron's monitor may be using the tablet for Help. Wait up to 5 minutes for the map to come back."""
+        for _ in range(20):
+            self.sleep(15)
+            if self.where_now() is not None:
+                self.report('Map back, carrying on')
+                return True
+        return False
 
     def where_now(self):
         """Look, and read the X:Y the game prints for the middle of the screen."""
@@ -1192,14 +1205,16 @@ class Scan:
             per = max(1.0, min(np.abs(np.array(self.off) @ np.array([.34 * w, 0])).max(),
                                np.abs(np.array(self.off) @ np.array([0, .26 * h])).max()))
             tries = max(tries, int(np.abs(np.array(t, float) - np.array(self.here, float)).max() / per) + 4)
-        for _ in range(tries):
-            got = self.where_now()
+        for k in range(tries):
+            got = self.here if k == 0 and self.here is not None else self.where_now()
             if got is None:
                 self.drag(random.uniform(-40, 40), random.uniform(-40, 40))
                 continue
             gap = np.array(t, float) - np.array(got, float)
             if np.abs(gap).max() <= 3:
-                return got
+                if k:
+                    return got
+                continue
             px = inv @ gap
             h, w = self.rgb.shape[:2]
             k = min(1.0, .34 * w / max(1e-6, abs(px[0])), .26 * h / max(1e-6, abs(px[1])))
@@ -1687,33 +1702,42 @@ BANNER_SPOTS = ((491, 488), (494, 507), (742, 421))   # APX banners in view here
 USABLE = (.06, .14, .94, .80)     # the part of the screen clear of the game's bars and buttons, as fractions
 
 
-def sweep_targets(cells, off, shape, cell=10):
-    """Tiles to centre on, in rows, so the views between them cover every cell that holds land."""
+def sweep_targets(cells, off, shape, cell=10, here=None):
+    """Tiles to centre on so the views, laid edge to edge the way the screen sits, cover every cell with land.
+
+    The screen is turned 45 degrees to the tile grid, so the views are laid out along the screen's own
+    axes. Rows go back and forth; with here, the sweep starts at the end nearest Ron."""
     h, w = shape[:2]
-    inv = np.linalg.inv(np.array(off, float))
+    m = np.array(off, float)
+    inv = np.linalg.inv(m)
     x0, y0, x1, y1 = USABLE
-    cx, cy = (x0 + x1) / 2 * w - w / 2, (y0 + y1) / 2 * h - h / 2      # centre of the usable part, from mid-screen
-    half_w, half_h = (x1 - x0) / 2 * w, (y1 - y0) / 2 * h
-    # The biggest square of tiles that fits inside the usable part of the screen.
-    r = min(min(half_w / max(1e-6, abs(p[0])), half_h / max(1e-6, abs(p[1])))
-            for p in (inv @ np.array(v) for v in ((1, 1), (1, -1), (-1, 1), (-1, -1))))
-    shift_ = np.array(off, float) @ np.array([cx, cy])          # tile offset of the usable centre
-    step = max(6.0, 1.8 * r)
-    have = set()
-    for row, a, b in cells:
-        for c in range(a, b + 1):
-            have.add((c, row))
+    sw, sh = (x1 - x0) * w, (y1 - y0) * h                       # usable part of the screen, pixels
+    mid = m @ np.array([(x0 + x1) / 2 * w - w / 2, (y0 + y1) / 2 * h - h / 2])
+    a, b = m @ np.array([.9 * sw, 0.0]), m @ np.array([0.0, .9 * sh])   # one view across, one view down
+    cen = np.array([((c + .5) * cell, (row + .5) * cell) for row, lo, hi in cells for c in range(lo, hi + 1)], float)
+    if not len(cen):
+        return []
+    # Lattice index range that covers the land.
+    ab = np.linalg.inv(np.column_stack([a, b]))
+    ij = (ab @ (cen - mid).T).T
+    i0, j0 = np.floor(ij.min(0)) - 1
+    i1, j1 = np.ceil(ij.max(0)) + 1
     out = []
-    ny = int(MAP_SIZE // step) + 1
-    for j in range(ny):
-        y = step / 2 + j * step
-        xs = [step / 2 + i * step for i in range(int(MAP_SIZE // step) + 1)]
-        if j % 2:
-            xs.reverse()
-        for x in xs:
-            lo_x, hi_x, lo_y, hi_y = int((x - r) // cell), int((x + r) // cell), int((y - r) // cell), int((y + r) // cell)
-            if any((i, k) in have for i in range(lo_x, hi_x + 1) for k in range(lo_y, hi_y + 1)):
-                out.append((int(round(x - shift_[0])), int(round(y - shift_[1]))))
+    for jj in range(int(j0), int(j1) + 1):
+        row = []
+        for ii in range(int(i0), int(i1) + 1):
+            p = ii * a + jj * b                       # middle of the usable part, in tiles
+            px = (inv @ (cen - p).T).T                # land cells seen from there, in pixels
+            if ((np.abs(px[:, 0]) <= sw / 2 + 20) & (np.abs(px[:, 1]) <= sh / 2 + 20)).any():
+                t = p - mid
+                row.append((int(round(t[0])), int(round(t[1]))))
+        if (jj - int(j0)) % 2:
+            row.reverse()
+        out += row
+    if here is not None and out:
+        d = lambda q: max(abs(q[0] - here[0]), abs(q[1] - here[1]))
+        if d(out[-1]) < d(out[0]):
+            out.reverse()
     return out
 
 

@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.6.1'
+__version__ = '1.6.2'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -1077,6 +1077,13 @@ class MapScanTests(RonCogTests):
         self.assertEqual(out['banners'][0][0], 'APX')
         m = self.cog._map_read(); m['state'] = 'completed'; self.cog._map_save(m)
         self.assertIsNone(poll('1.18.0'))         # only once
+
+    def test_banner_sweep_resumes_from_the_cells_left(self):
+        runs = [[5, 10, 14]]
+        self.assertEqual(ron.cells_left(runs, {'11,5', '12,5'}), [[5, 10, 10], [5, 13, 14]])
+        got = ron.covered_cells((500, 400), [[.02, .02], [-.02, .02]], (1200, 1920))
+        self.assertIn('50,40', got)
+        self.assertTrue(all(0 <= int(c.split(',')[0]) < 120 for c in got))
 
     def test_banner_names_are_read_from_tesseract_words(self):
         W = lambda t, l, tp=100, w=80, h=20: {'text': t, 'left': l, 'top': tp, 'width': w, 'height': h}
