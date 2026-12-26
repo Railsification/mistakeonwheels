@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.15.0'
+__version__ = '1.15.1'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,7 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.15.1: HotBot reads the game's X:Y off each sweep view and places banners from it.
 v1.15.0: banner sweep resumes: HotBot keeps the banners and the 10-tile cells already covered until a sweep
 finishes, sends only the cells left, and posts banners.json even when a run stops part way.
 v1.14.1: banner sweep runs again once (its first run hit the 96 KB upload limit); HotBot reports the words it saw on each view.
@@ -188,15 +189,21 @@ def read_view(data):
  passes = ((gray.resize((int(img.width * 1.5), int(img.height * 1.5))), 1.5),     # reads most names
            (Image.fromarray(255 - a[:, :, 0]), 1.0),                              # yellow and white names
            (Image.fromarray(np.where(a.max(2) >= 212, 0, 255).astype(np.uint8)), 1.0))
+ spot = None
  for pic, k in passes:
   d = pytesseract.image_to_data(pic, config='--psm 11', output_type=pytesseract.Output.DICT)
   words = [{'text': t, 'left': l / k, 'top': tp / k, 'width': w / k, 'height': h / k}
            for t, l, tp, w, h in zip(d['text'], d['left'], d['top'], d['width'], d['height']) if str(t).strip()]
   seen += [v['text'] for v in words if len(v['text']) > 3 and v['text'] not in seen]
+  if spot is None:
+   low = ' '.join(v['text'] for v in sorted(words, key=lambda v: (round(v['top'] / 20), v['left'])) if v['top'] > .7 * img.height)
+   hit = re.search(r'X\s*[:;.]?\s*(\d{1,4})\D{0,4}Y\s*[:;.]?\s*(\d{1,4})', low)
+   if hit and int(hit.group(1)) < 1200 and int(hit.group(2)) < 1200:
+    spot = (int(hit.group(1)), int(hit.group(2)))
   for f in parse_labels(words):
    if not any(g[1] == f[1] and abs(g[2] - f[2]) < 60 and abs(g[3] - f[3]) < 25 for g in found):
     found.append(f)
- return found, img.size, seen
+ return found, img.size, seen, spot
 
 
 def merge_labels(items, found, at, off, size):
@@ -2659,6 +2666,9 @@ class RonBurgundyCog(commands.Cog):
   try:
    got = await asyncio.get_running_loop().run_in_executor(None, read_view, data)
    found, size, seen = got[0], got[1], (got[2] if len(got) > 2 else [])
+   spot = got[3] if len(got) > 3 else None
+   if spot and max(abs(spot[0] - at[0]), abs(spot[1] - at[1])) <= 40:
+    at = spot                                   # the game's own X:Y beats Ron's reckoning
   except Exception as exc:
    err('Ron banner sweep: could not read a view: ' + type(exc).__name__)
    return web.json_response({'labels': 0, 'total': 0})

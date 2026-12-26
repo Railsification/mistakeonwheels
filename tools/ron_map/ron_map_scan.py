@@ -68,7 +68,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.25.1'
+__version__ = '1.25.2'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1045,7 +1045,7 @@ class Scan:
         measured from the game's own coordinates, and every view checks where it really is."""
         if not self.t.awake_in_game():
             raise Lost('The game was not open on the tablet')
-        self.here = None
+        self.here, self.blind = None, 0
         self.fast = self.t.touch()
         self.rgb, self.view = self.look()
         for _ in range(3):
@@ -1131,12 +1131,11 @@ class Scan:
             if time.time() - self.began > SWEEP_SECONDS:
                 self.report('Out of time, stopping the sweep here')
                 break
-            if self.go_to_tile(t) is None and not self.wait_for_map():
-                missed += 1
-                if missed > 25 and missed > n // 4:
-                    raise Lost('Ron kept losing his place on the map' + self.story(),
+            if self.go_to_tile(t) is None or self.blind >= 8:
+                if not self.wait_for_map():
+                    raise Lost('The map coordinates stopped showing for over 5 minutes' + self.story(),
                                [('What Ron was looking at', self.rgb)])
-                continue
+                self.blind = 0
             try:
                 work.put((self.rgb.copy(), self.here, [list(r) for r in self.off]), timeout=20)
             except queue.Full:              # HotBot is slow: skip this view, the next run picks the cell up
@@ -1198,28 +1197,34 @@ class Scan:
         return m.T.tolist()                  # tiles = off @ pixels
 
     def go_to_tile(self, t, tries=6):
-        """Bring tile t to the middle of the screen, near enough that the view covers its square."""
-        inv = np.linalg.inv(np.array(self.off))
-        if self.here is not None:
-            h, w = self.rgb.shape[:2]
-            per = max(1.0, min(np.abs(np.array(self.off) @ np.array([.34 * w, 0])).max(),
-                               np.abs(np.array(self.off) @ np.array([0, .26 * h])).max()))
-            tries = max(tries, int(np.abs(np.array(t, float) - np.array(self.here, float)).max() / per) + 4)
+        """Move so tile t is in the middle of the screen.
+
+        Ron works out where he is from his own drags and reads the game's X:Y once after each drag to
+        correct it. A missed reading costs nothing; HotBot also reads X:Y off every view it gets."""
+        m = np.array(self.off, float)
+        inv = np.linalg.inv(m)
+        h, w = self.rgb.shape[:2]
+        if self.here is None and self.where_now() is None:
+            return None
+        per = max(1.0, min(np.abs(m @ np.array([.34 * w, 0])).max(), np.abs(m @ np.array([0, .26 * h])).max()))
+        tries = max(tries, int(np.abs(np.array(t, float) - np.array(self.here, float)).max() / per) + 3)
         for k in range(tries):
-            got = self.here if k == 0 and self.here is not None else self.where_now()
-            if got is None:
-                self.drag(random.uniform(-40, 40), random.uniform(-40, 40))
-                continue
-            gap = np.array(t, float) - np.array(got, float)
-            if np.abs(gap).max() <= 3:
-                if k:
-                    return got
-                continue
+            gap = np.array(t, float) - np.array(self.here, float)
+            if np.abs(gap).max() <= 4 and k:
+                return self.here
             px = inv @ gap
-            h, w = self.rgb.shape[:2]
-            k = min(1.0, .34 * w / max(1e-6, abs(px[0])), .26 * h / max(1e-6, abs(px[1])))
-            self.drag(px[0] * k, px[1] * k)
-        return self.where_now() if self.here is not None and np.abs(np.array(t) - np.array(self.here)).max() <= 6 else None
+            f = min(1.0, .34 * w / max(1e-6, abs(px[0])), .26 * h / max(1e-6, abs(px[1])))
+            self.drag(px[0] * f, px[1] * f)
+            est = np.array(self.here, float) + m @ (px * f)
+            self.rgb, self.view = self.look()
+            got = self.t.where(self.rgb)
+            if got is not None:
+                self.here, self.blind = got, 0
+            else:
+                self.here, self.blind = (int(round(est[0])), int(round(est[1]))), self.blind + 1
+            if f >= 1.0 and (got is None or np.abs(np.array(t, float) - np.array(got, float)).max() <= 4):
+                return self.here
+        return self.here
 
     def story(self):
         h, w = self.rgb.shape[:2]
@@ -1729,7 +1734,7 @@ def sweep_targets(cells, off, shape, cell=10, here=None):
             p = ii * a + jj * b                       # middle of the usable part, in tiles
             px = (inv @ (cen - p).T).T                # land cells seen from there, in pixels
             if ((np.abs(px[:, 0]) <= sw / 2 + 20) & (np.abs(px[:, 1]) <= sh / 2 + 20)).any():
-                t = p - mid
+                t = np.clip(p - mid, 8, MAP_SIZE - 9)      # a spot off the edge can never be centred
                 row.append((int(round(t[0])), int(round(t[1]))))
         if (jj - int(j0)) % 2:
             row.reverse()
