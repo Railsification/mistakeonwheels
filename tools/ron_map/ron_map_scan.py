@@ -68,7 +68,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.25.2'
+__version__ = '1.25.3'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -76,7 +76,7 @@ CONFIG_DIR = Path(os.environ.get('RON_CONFIG_DIR', '/etc/ron-burgundy'))
 GAME = 'com.gof.global'
 MAX_FRAMES = 5000
 MAX_SECONDS = 3 * 60 * 60
-SWEEP_SECONDS = 10 * 60 * 60    # the banner sweep resumes where it stopped, so it may run long
+SWEEP_SECONDS = 14 * 60 * 60   # one run; HotBot posts what is done and the next run carries on
 MAP_SIZE = 1199              # X and Y both run from 0 to this
 ZIP_ROOM = 180 * 1024 * 1024
 ZIP_PART = 6 * 1024 * 1024
@@ -1111,6 +1111,7 @@ class Scan:
         self.off = self.measure()
         targets = sweep_targets(cells, self.off, self.rgb.shape, here=self.here)
         self.report(f'Sweeping {len(targets)} views')
+        self.pairs, self.last_got, self.px_since = [], None, np.zeros(2)
         seen, missed, last = 0, 0, {}
         work = queue.Queue(maxsize=6)
 
@@ -1169,9 +1170,10 @@ class Scan:
     def drag(self, dx, dy):
         """Move the camera by (dx, dy) screen pixels: the finger drags the map the other way."""
         h, w = self.rgb.shape[:2]
-        x, y = w * random.uniform(.47, .53), h * random.uniform(.47, .53)
+        x, y = w * random.uniform(.47, .53) + dx / 2, h * random.uniform(.47, .53) + dy / 2   # centred on the screen
         self.t.swipe(x, y, x - dx, y - dy, random.randint(380, 520))
         self.moves += 1
+        self.px_since = getattr(self, 'px_since', np.zeros(2)) + (dx, dy)
         self.sleep(random.uniform(.7, .9))
 
     def measure(self):
@@ -1196,6 +1198,29 @@ class Scan:
         m, *_ = np.linalg.lstsq(np.array(rows, float), np.array(cols, float), rcond=None)
         return m.T.tolist()                  # tiles = off @ pixels
 
+    def tune(self, got):
+        """Sharpen the pixels-to-tiles sum from real moves: each X:Y reading against the drags since the last one."""
+        pairs = getattr(self, 'pairs', None)
+        if pairs is None:
+            return
+        last, px = getattr(self, 'last_got', None), np.array(getattr(self, 'px_since', np.zeros(2)), float)
+        self.last_got, self.px_since = got, np.zeros(2)
+        if last is None or np.abs(px).max() < .2 * self.rgb.shape[1]:
+            return
+        moved = np.array(got, float) - np.array(last, float)
+        guess = np.array(self.off, float) @ px
+        if np.abs(moved - guess).max() > max(6.0, .35 * np.abs(guess).max()):
+            return                                  # something else moved the map: not a fair sample
+        pairs.append((px, moved))
+        del pairs[:-40]
+        if len(pairs) >= 6:
+            P = np.array([q[0] for q in pairs]).T
+            T = np.array([q[1] for q in pairs]).T
+            try:
+                self.off = (T @ P.T @ np.linalg.inv(P @ P.T)).tolist()
+            except np.linalg.LinAlgError:
+                pass
+
     def go_to_tile(self, t, tries=6):
         """Move so tile t is in the middle of the screen.
 
@@ -1206,19 +1231,23 @@ class Scan:
         h, w = self.rgb.shape[:2]
         if self.here is None and self.where_now() is None:
             return None
-        per = max(1.0, min(np.abs(m @ np.array([.34 * w, 0])).max(), np.abs(m @ np.array([0, .26 * h])).max()))
+        per = max(1.0, min(np.abs(m @ np.array([.6 * w, 0])).max(), np.abs(m @ np.array([0, .45 * h])).max()))
         tries = max(tries, int(np.abs(np.array(t, float) - np.array(self.here, float)).max() / per) + 3)
         for k in range(tries):
             gap = np.array(t, float) - np.array(self.here, float)
             if np.abs(gap).max() <= 4 and k:
                 return self.here
             px = inv @ gap
-            f = min(1.0, .34 * w / max(1e-6, abs(px[0])), .26 * h / max(1e-6, abs(px[1])))
+            f = min(1.0, .6 * w / max(1e-6, abs(px[0])), .45 * h / max(1e-6, abs(px[1])))
             self.drag(px[0] * f, px[1] * f)
             est = np.array(self.here, float) + m @ (px * f)
+            if f < 1.0 and k % 2 == 0:      # part way on a long move: trust every other drag
+                self.here = (int(round(est[0])), int(round(est[1])))
+                continue
             self.rgb, self.view = self.look()
             got = self.t.where(self.rgb)
             if got is not None:
+                self.tune(got)
                 self.here, self.blind = got, 0
             else:
                 self.here, self.blind = (int(round(est[0])), int(round(est[1]))), self.blind + 1
@@ -1739,6 +1768,13 @@ def sweep_targets(cells, off, shape, cell=10, here=None):
         if (jj - int(j0)) % 2:
             row.reverse()
         out += row
+    seen, uniq = set(), []
+    for q in out:                                  # spots clipped to the map edge land on top of each other
+        k = (q[0] // 4, q[1] // 4)
+        if k not in seen:
+            seen.add(k)
+            uniq.append(q)
+    out = uniq
     if here is not None and out:
         d = lambda q: max(abs(q[0] - here[0]), abs(q[1] - here[1]))
         if d(out[-1]) < d(out[0]):
