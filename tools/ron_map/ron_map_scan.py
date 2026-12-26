@@ -68,7 +68,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.25.3'
+__version__ = '1.25.4'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -76,6 +76,7 @@ CONFIG_DIR = Path(os.environ.get('RON_CONFIG_DIR', '/etc/ron-burgundy'))
 GAME = 'com.gof.global'
 MAX_FRAMES = 5000
 MAX_SECONDS = 3 * 60 * 60
+BEAT_SECONDS = 120               # HotBot gives up on a scan that is quiet for 12 minutes
 SWEEP_SECONDS = 14 * 60 * 60   # one run; HotBot posts what is done and the next run carries on
 MAP_SIZE = 1199              # X and Y both run from 0 to this
 ZIP_ROOM = 180 * 1024 * 1024
@@ -806,7 +807,13 @@ class Scan:
     BLIND = 5           # moves in a row without a reading before giving up
 
     def __init__(self, tablet, folder, report, sleep=time.sleep):
-        self.t, self.folder, self.report, self.sleep = tablet, Path(folder), report, sleep
+        self.t, self.folder, self.sleep = tablet, Path(folder), sleep
+        self.said, self.doing, self.clock = time.monotonic(), 'Moving across the map', time.monotonic
+
+        def say_it(text):                  # every report also tells HotBot Ron is still going
+            self.said = self.clock()
+            report(text)
+        self.report = say_it
         self.frames, self.pos, self.began, self.zoomed = [], [0.0, 0.0], time.time(), True
         self.scrolled, self.told, self.doing, self.moves = False, time.time(), '', 0
         self.pinches, self.need, self.walked, self.reads = [], 0, 0, [0, 0]
@@ -1132,6 +1139,7 @@ class Scan:
             if time.time() - self.began > SWEEP_SECONDS:
                 self.report('Out of time, stopping the sweep here')
                 break
+            self.doing = f'View {n + 1} of {len(targets)}: moving to {t[0]}:{t[1]}'
             if self.go_to_tile(t) is None or self.blind >= 8:
                 if not self.wait_for_map():
                     raise Lost('The map coordinates stopped showing for over 5 minutes' + self.story(),
@@ -1147,10 +1155,17 @@ class Scan:
         helper.join(timeout=600)
         return seen
 
+    def beat(self):
+        """Long moves and waits send a line every 2 minutes, so HotBot never takes the quiet for a hang."""
+        if self.clock() - self.said > BEAT_SECONDS:
+            self.report(self.doing)
+
     def wait_for_map(self):
         """Ron's monitor may be using the tablet for Help. Wait up to 5 minutes for the map to come back."""
         for _ in range(20):
             self.sleep(15)
+            self.doing = 'Waiting for the map to come back'
+            self.beat()
             if self.where_now() is not None:
                 self.report('Map back, carrying on')
                 return True
@@ -1234,6 +1249,7 @@ class Scan:
         per = max(1.0, min(np.abs(m @ np.array([.6 * w, 0])).max(), np.abs(m @ np.array([0, .45 * h])).max()))
         tries = max(tries, int(np.abs(np.array(t, float) - np.array(self.here, float)).max() / per) + 3)
         for k in range(tries):
+            self.beat()
             gap = np.array(t, float) - np.array(self.here, float)
             if np.abs(gap).max() <= 4 and k:
                 return self.here

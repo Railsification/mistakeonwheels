@@ -700,3 +700,34 @@ class BannerSweepRunTests(unittest.TestCase):
         self.assertGreater(got, 0)
         self.assertGreater(len(sent), 3)
         self.assertTrue(callable(sc.go_to_tile))
+
+    def test_long_moves_keep_telling_hotbot_ron_is_going(self):
+        import tempfile
+
+        class T:
+            size, fingers = (600, 960), True
+
+            def __init__(self):
+                self.x, self.y = 100.0, 100.0
+
+            def screen(self):
+                return np.zeros((960, 600, 3), np.uint8)
+
+            def where(self, rgb):
+                return None                      # the X:Y never reads: Ron goes on his own drags
+
+            def swipe(self, x1, y1, x2, y2, ms):
+                self.x += .01 * (x1 - x2)
+        said = []
+        sc = scan.Scan(T(), tempfile.mkdtemp(), said.append, lambda n: None)
+        now = [0.0]
+
+        def clock():
+            now[0] += 30                         # every step of the move takes 30 seconds
+            return now[0]
+        sc.clock, sc.said = clock, 0.0
+        sc.rgb, sc.view = sc.look()
+        sc.here, sc.off = (100, 100), [[.01, 0], [0, .01]]
+        sc.doing = 'View 5 of 9: moving to 1000:100'
+        sc.go_to_tile((1000, 100), 40)
+        self.assertGreaterEqual(said.count('View 5 of 9: moving to 1000:100'), 3)
