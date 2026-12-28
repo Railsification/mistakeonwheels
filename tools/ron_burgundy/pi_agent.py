@@ -1,7 +1,7 @@
 # tools/ron_burgundy/pi_agent.py
 from __future__ import annotations
 
-__version__ = "2.10.0"
+__version__ = "2.11.0"
 
 import argparse
 import hashlib
@@ -60,6 +60,45 @@ def extract_chat_lines(text: str) -> list[str]:
         if line not in lines:
             lines.append(line)
     return lines
+
+
+CHAT_NAME_RE = re.compile(r"^\W{0,6}(?:V\s*I\s*P\s*\d{1,2}\s*)?\[\s*([A-Za-z0-9]{3})\s*[\]|JIl1)]\s*(\S.{0,40})$")
+CHAT_TIME_RE = re.compile(r"^\d{1,2}[:.]\d{2}$")
+
+
+def split_chat_messages(text: str) -> list[tuple[str, list[str]]]:
+    """Group chat OCR into (speaker, lines), so a name is posted with what that player said.
+
+    In WoS the "[TAG]Name" line sits above the chat bubble, and the avatar and badges
+    read as short scraps ("fa", "=", "Wa"). A name with no readable words after it
+    gives nothing. Lines above the first name (alliance notices such as "... left your
+    Alliance", or a message whose name has scrolled off) come back one by one with an
+    empty speaker, exactly as extract_chat_lines() reads them.
+    """
+    groups: list[tuple[str, list[str]]] = []
+    excluded = {"chat", "world", "personal", "alliance notice", "send",
+                "tap to enter", "regular notice", "starred notice", "today"}
+    speaker = ""
+    for raw in text.splitlines():
+        line = re.sub(r"\s+", " ", raw.strip())
+        if not line:
+            continue
+        name = CHAT_NAME_RE.match(line)
+        if name:
+            speaker = f"[{name.group(1)}]{name.group(2).strip()}"
+            groups.append((speaker, []))
+            continue
+        key = line.casefold().strip("[] ")
+        if len(line) > 350 or key in excluded or BAD_UI_LINE.fullmatch(line) or CHAT_TIME_RE.fullmatch(line):
+            continue
+        if not speaker:
+            if len(line) >= 9 and all(line not in g[1] for g in groups):
+                groups.append(("", [line]))
+            continue
+        if line.startswith("!") or sum(ch.isalpha() for ch in line) >= 5:
+            if line not in groups[-1][1]:
+                groups[-1][1].append(line)
+    return [g for g in groups if g[1]]
 
 
 def summarize_mail(category: str, body: str, limit: int = 1000) -> str:

@@ -1,7 +1,7 @@
 # tools/ron_burgundy/dashboard.py
 from __future__ import annotations
 
-__version__ = "2.15.0"
+__version__ = "2.15.1"
 
 import base64
 import copy
@@ -852,7 +852,7 @@ class LocalController:
     def offline_ocr_loop(self):
         """Decode persisted capture jobs; no ADB calls or screen interaction."""
         from readings import extract_readings
-        from pi_agent import fingerprint, extract_chat_lines
+        from pi_agent import fingerprint, extract_chat_lines, split_chat_messages
         from PIL import Image
         while not self.stop_flag.is_set():
             with self.lock:
@@ -947,14 +947,23 @@ class LocalController:
                         self.control.consider_plan_text('chat',text)
                         # Pi only transports text. Chat commands/replies are owned
                         # by the GitHub Discord cog, not by wos_commands.py.
-                        for message in extract_chat_lines(text):
-                            if len(message)>=9:
-                                # Existing Journal readings are already baseline;
-                                # do not suddenly repost months of old chat.
-                                fresh=self.journal.remember(
-                                    fingerprint('chat',message,'persistent'),'chat',message)
-                                if fresh:
+                        # A player's name goes out with what they said, never on its own.
+                        # Each line is still remembered by itself, as before, so chat
+                        # already posted is not posted again.
+                        for speaker, said in split_chat_messages(text):
+                            # Existing Journal readings are already baseline;
+                            # do not suddenly repost months of old chat.
+                            fresh=[line for line in said if self.journal.remember(
+                                fingerprint('chat',line,'persistent'),'chat',line)]
+                            if not speaker:
+                                for message in fresh:
                                     self.control.observe_chat(message,observed)
+                                continue
+                            for command in [line for line in fresh if line.startswith('!')]:
+                                self.control.observe_chat(command,observed)   # typed commands go through as typed
+                            words=' '.join(line for line in fresh if not line.startswith('!'))
+                            if words:
+                                self.control.observe_chat((speaker+': '+words)[:250],observed)
                     else:
                         for record in lines:
                             day=when.strftime("%Y-%m-%d")

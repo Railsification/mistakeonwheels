@@ -1,6 +1,6 @@
 # tests/test_ron_queue_recovery.py
 from __future__ import annotations
-__version__ = '1.0.3'
+__version__ = '1.0.4'
 
 import json
 import sys
@@ -106,6 +106,22 @@ class QueueRecoveryTests(unittest.TestCase):
         self.assertEqual(lines,['!ron status'])
         payloads=[json.loads(x[0]) for x in self.ctrl.control.db.execute("SELECT body FROM outbound")]
         self.assertTrue(any(p.get('kind')=='chat' and p.get('data',{}).get('text')=='!ron status' for p in payloads))
+
+    def test_alliance_chat_posts_names_with_what_was_said(self):
+        self.ctrl.agent.queue_screenshot('chat', self.tablet.screen())
+        text='[APX|dx/dy\n= VIP9[APX|SabakSabak\n=\n@ [APXJAlaska TF 5000\nWa\nHi stinky\n[APX]Phoenix\n!ron status'
+        with patch('dashboard.ocr_image',return_value=text):
+            worker=threading.Thread(target=self.ctrl.offline_ocr_loop,daemon=True)
+            worker.start()
+            until=time.monotonic()+3
+            while time.monotonic()<until:
+                if self.ctrl.journal.db.execute("SELECT COUNT(*) FROM pending_ocr").fetchone()[0]==0:
+                    break
+                time.sleep(.03)
+            self.ctrl.stop_flag.set();worker.join(timeout=3)
+        payloads=[json.loads(x[0]) for x in self.ctrl.control.db.execute("SELECT body FROM outbound")]
+        sent=[p['data']['text'] for p in payloads if p.get('kind')=='chat']
+        self.assertEqual(sent,['[APX]Alaska TF 5000: Hi stinky','!ron status'])
 
     def test_missing_job_state_returns_none(self):
         self.assertIsNone(self.ctrl.control.job_state('does-not-exist'))
