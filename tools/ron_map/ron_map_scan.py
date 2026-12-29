@@ -68,7 +68,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.26.0'
+__version__ = '1.27.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1079,7 +1079,7 @@ class Scan:
             if self.go_to_tile(spot, 80) is None:
                 self.report(f'Could not get to {spot[0]}:{spot[1]}')
                 continue
-            step = 0
+            step, counts, poor = 0, {}, 0
             for step in range(10):
                 got = self.where_now()
                 if got is None:
@@ -1089,9 +1089,10 @@ class Scan:
                 n = int(reply.get('labels', 0))
                 self.report(f'Zoom step {step} at {got[0]}:{got[1]}: {n} names, {reply.get("words", "?")} words '
                             f'({reply.get("sample", "")})')
-                if n > best:
-                    best, best_step = n, step
-                elif best and n < best / 2:
+                counts[step] = n
+                best = max(best, n)
+                poor = poor + 1 if best and n < best / 2 else 0
+                if poor >= 2:               # one bad view can be bad luck; two in a row is too far out
                     break
                 if not self.t.zoom(True):
                     break
@@ -1103,6 +1104,9 @@ class Scan:
                 self.off = self.measure()
                 self.go_to_tile(spot, 20)
             if best:
+                # the furthest-out step that still reads most names: fewer views to sweep
+                best_step = max(k for k, v in counts.items() if v >= max(1, .6 * best))
+                best = counts[best_step]
                 for _ in range(step - best_step):
                     self.t.zoom(False)
                     self.sleep(1)
@@ -1811,11 +1815,31 @@ def sweep_targets(cells, off, shape, cell=10, here=None):
             seen.add(k)
             uniq.append(q)
     out = uniq
-    if here is not None and out:
-        d = lambda q: max(abs(q[0] - here[0]), abs(q[1] - here[1]))
-        if d(out[-1]) < d(out[0]):
-            out.reverse()
+    if here is not None and len(out) > 1:
+        out = nearest_first(out, off, shape, here)
     return out
+
+
+def nearest_first(spots, off, shape, here):
+    """Visit the views in drag order: always the one fewest drags away next.
+
+    On a rerun only the cells missed last time are left, scattered all over the map.
+    Walking them row by row sent Ron hundreds of tiles between views; this goes to
+    the nearest one each time."""
+    h, w = shape[:2]
+    inv = np.linalg.inv(np.array(off, float))       # tiles to screen pixels
+    q = (inv @ np.array(spots, float).T).T / np.array([.34 * w, .26 * h])   # in drags
+    now = inv @ np.array(here, float) / np.array([.34 * w, .26 * h])
+    left = np.ones(len(spots), bool)
+    order = []
+    for _ in range(len(spots)):
+        cost = np.abs(q - now).max(axis=1)
+        cost[~left] = np.inf
+        k = int(cost.argmin())
+        order.append(spots[k])
+        left[k] = False
+        now = q[k]
+    return order
 
 
 def jpeg(img):

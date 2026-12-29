@@ -744,3 +744,13 @@ class BannerSweepRunTests(unittest.TestCase):
         self.assertIsNone(sc.fix)
         sc.use_fix()                                     # nothing new: Ron stays put
         self.assertEqual(sc.here, (412, 199))
+
+    def test_scattered_views_are_visited_nearest_first(self):
+        import random
+        rnd = random.Random(4)
+        spots = [(rnd.randint(20, 1180), rnd.randint(20, 1180)) for _ in range(300)]
+        off, shape = [[.0086, .0086], [-.0086, .0086]], (1920, 1200, 3)
+        order = scan.nearest_first(spots, off, shape, (491, 488))
+        self.assertEqual(sorted(order), sorted(spots))
+        walk = lambda seq: sum(max(abs(a[0] - b[0]), abs(a[1] - b[1])) for a, b in zip(seq, seq[1:]))
+        self.assertLess(walk(order), walk(spots) / 4)
