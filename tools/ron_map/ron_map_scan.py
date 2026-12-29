@@ -68,7 +68,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.27.0'
+__version__ = '1.28.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -77,6 +77,9 @@ GAME = 'com.gof.global'
 MAX_FRAMES = 5000
 MAX_SECONDS = 3 * 60 * 60
 BEAT_SECONDS = 120               # HotBot gives up on a scan that is quiet for 12 minutes
+MOVE_SECONDS = 1.3              # one drag across most of the screen while recording
+SEND_EVERY = .55                # send HotBot a screenshot each time the map has moved this much of the screen
+READERS = 4                     # views HotBot reads at once
 SWEEP_SECONDS = 14 * 60 * 60   # one run; HotBot posts what is done and the next run carries on
 MAP_SIZE = 1199              # X and Y both run from 0 to this
 ZIP_ROOM = 180 * 1024 * 1024
@@ -1125,13 +1128,16 @@ class Scan:
         self.pairs, self.last_got, self.px_since = [], None, np.zeros(2)
         self.px_total, self.fix = np.zeros(2), None
         seen, missed, last = 0, 0, {}
-        work = queue.Queue(maxsize=6)
+        work = queue.Queue(maxsize=8)
+        self.stats = lambda: (seen, last)
+        self.ask_hotbot = read
 
         def sender():                      # HotBot reads while Ron keeps moving
             nonlocal seen, last
             while True:
                 item = work.get()
                 if item is None:
+                    work.put(None)          # let the other readers finish too
                     return
                 args, px_then = item
                 try:
@@ -1141,8 +1147,11 @@ class Scan:
                         self.fix = (tuple(last['spot']), px_then)
                 except Exception as e:      # one lost view must not stop the sweep
                     say('view not sent:', e)
-        helper = threading.Thread(target=sender, daemon=True)
-        helper.start()
+        helpers = [threading.Thread(target=sender, daemon=True) for _ in range(READERS)]
+        for helper in helpers:
+            helper.start()
+        if self.t.fingers and self.recording_works(read, best):
+            targets = self.recorded_passes(targets, work)   # what is left if the fast touch drops out
         for n, t in enumerate(targets):
             if time.time() - self.began > SWEEP_SECONDS:
                 self.report('Out of time, stopping the sweep here')
@@ -1162,8 +1171,132 @@ class Scan:
             if n % 10 == 0:
                 self.report(f'View {n + 1} of {len(targets)}, {seen} names read, {last.get("total", 0)} banners so far')
         work.put(None)
-        helper.join(timeout=600)
+        for helper in helpers:
+            helper.join(timeout=600)
         return seen
+
+    def moving_frames(self, dx):
+        """Drag the camera dx screen pixels across the screen, taking screenshots while it moves.
+
+        Returns [(screenshot, tile it shows, drags so far)] or None when the finger dropped out.
+        The finger eases in and out, so how far the map has moved at each screenshot comes from
+        the time it was taken. HotBot reads the X:Y off each one and corrects Ron from that."""
+        h, w = self.rgb.shape[:2]
+        seconds = max(.6, MOVE_SECONDS * abs(dx) / (.64 * w))
+        y = h * random.uniform(.44, .52)
+        x1, x2 = w / 2 + dx / 2, w / 2 - dx / 2
+        done = {}
+
+        def move():
+            try:
+                done['ok'] = self.t.finger([(x1, y, x2, y)], seconds, hold=.15)
+            except Exception as e:          # the screenshots stop with it; the caller falls back
+                say('moving drag failed:', e)
+                done['ok'] = False
+        finger = threading.Thread(target=move, daemon=True)
+        start, m = np.array(self.here, float), np.array(self.off, float)
+        px0 = np.array(getattr(self, 'px_total', np.zeros(2)), float)
+        frames, t0 = [], time.monotonic()
+        finger.start()
+        while finger.is_alive():
+            a = time.monotonic()
+            rgb = self.t.screen()
+            p = min(1.0, max(0.0, ((a + time.monotonic()) / 2 - t0) / seconds))
+            p = p * p * (3 - 2 * p)
+            at = start + m @ np.array([dx * p, 0.0])
+            frames.append((rgb, (int(round(at[0])), int(round(at[1]))), px0 + (dx * p, 0.0)))
+        finger.join()
+        if not done.get('ok'):
+            return None
+        self.moves += 1
+        self.px_since = getattr(self, 'px_since', np.zeros(2)) + (dx, 0.0)
+        self.px_total = px0 + (dx, 0.0)
+        end = start + m @ np.array([dx, 0.0])
+        self.here = (int(round(end[0])), int(round(end[1])))
+        self.rgb = frames[-1][0] if frames else self.rgb
+        return frames
+
+    def recording_works(self, read, still):
+        """One drag with screenshots taken while the map moves: do the banner names still read?"""
+        h, w = self.rgb.shape[:2]
+        try:
+            frames = self.moving_frames(.5 * w)
+        except TabletError as e:
+            say('moving test:', e)
+            return False
+        if not frames:
+            return False
+        got = [int((read(rgb, at, self.off) or {}).get('labels', 0)) for rgb, at, _ in frames[:4]]
+        back = self.moving_frames(-.5 * w)          # back where the test started
+        ok = back is not None and bool(got) and max(got) >= max(1, .5 * still)
+        self.report(f'Screenshots while the map moves read {", ".join(map(str, got)) or "no"} names '
+                    f'(a still view read {still}): ' + ('sweeping without stopping' if ok else 'stopping for each view'))
+        self.rgb, self.view = self.look()
+        return ok
+
+    def recorded_passes(self, targets, work):
+        """Sweep the views in long passes across the screen, taking screenshots while the map moves.
+
+        One pass per row of views, back and forth like mowing a lawn. Only the part of each row
+        with views to take is swept. Returns the views still to do if the fast touch drops out."""
+        h, w = self.rgb.shape[:2]
+        inv = np.linalg.inv(np.array(self.off, float))
+        sy = .9 * (USABLE[3] - USABLE[1]) * h
+        rows = {}
+        for t in targets:
+            q = inv @ np.array(t, float)
+            rows.setdefault(int(round(q[1] / sy)), []).append((q[0], t))
+        order = sorted(rows)
+        here_row = (inv @ np.array(self.here, float))[1] / sy
+        if abs(order[-1] - here_row) < abs(order[0] - here_row):
+            order.reverse()
+        gap = lambda a, b: max(abs(a[0] - b[0]), abs(a[1] - b[1]))
+        last_sent = None
+
+        def send(rgb, at, px):
+            nonlocal last_sent
+            if last_sent is not None and abs(px[0] - last_sent[0]) < SEND_EVERY * w and \
+                    abs(px[1] - last_sent[1]) < .5 * h:
+                return                              # this spot is already in a view on its way to HotBot
+            try:
+                work.put(((rgb.copy(), at, [list(r) for r in self.off]), np.array(px, float)), timeout=20)
+                last_sent = np.array(px, float)
+            except queue.Full:
+                say('view skipped, HotBot busy')
+
+        for i, k in enumerate(order):
+            row = [t for _, t in sorted(rows[k])]
+            if gap(self.here, row[-1]) < gap(self.here, row[0]):
+                row.reverse()
+            if time.time() - self.began > SWEEP_SECONDS:
+                self.report('Out of time, stopping the sweep here')
+                return []
+            self.doing = f'Pass {i + 1} of {len(order)}: moving to {row[0][0]}:{row[0][1]}'
+            self.use_fix()
+            if self.go_to_tile(row[0]) is None or self.blind >= 8:
+                if not self.wait_for_map():
+                    raise Lost('The map coordinates stopped showing for over 5 minutes' + self.story(),
+                               [('What Ron was looking at', self.rgb)])
+                self.blind = 0
+            last_sent = None
+            send(self.rgb, self.here, getattr(self, 'px_total', np.zeros(2)))
+            span = (inv @ (np.array(row[-1], float) - np.array(self.here, float)))[0]
+            togo, sign = abs(span) + .45 * w, (1.0 if span >= 0 else -1.0)
+            self.doing = f'Pass {i + 1} of {len(order)}: sweeping'
+            while togo > 1:
+                step = min(.64 * w, togo)
+                frames = self.moving_frames(sign * step)
+                if frames is None:
+                    self.report('The fast touch dropped out: stopping for each view from here')
+                    return [t for kk in order[i:] for _, t in sorted(rows[kk])]
+                for rgb, at, px in frames:
+                    send(rgb, at, px)
+                togo -= step
+                self.beat()
+                self.use_fix()
+            seen, last = self.stats()
+            self.report(f'Pass {i + 1} of {len(order)}, {seen} names read, {last.get("total", 0)} banners so far')
+        return []
 
     def use_fix(self):
         """Where HotBot read the game's X:Y off an earlier view, put Ron there plus the drags since.
@@ -1183,14 +1316,25 @@ class Scan:
             self.report(self.doing or 'Moving across the map')
 
     def wait_for_map(self):
-        """Ron's monitor may be using the tablet for Help. Wait up to 5 minutes for the map to come back."""
-        for _ in range(20):
-            self.sleep(15)
-            self.doing = 'Waiting for the map to come back'
-            self.beat()
+        """Wait up to 5 minutes for the map's X:Y to read again. HotBot is asked too: it often
+        reads the X:Y off a screenshot when the Pi cannot."""
+        ask = getattr(self, 'ask_hotbot', None)
+        for k in range(20):
             if self.where_now() is not None:
                 self.report('Map back, carrying on')
                 return True
+            if ask:
+                try:
+                    spot = (ask(self.rgb, self.here, self.off) or {}).get('spot')
+                except Exception as e:
+                    spot = None
+                    say('HotBot could not read the X:Y:', e)
+                if spot:
+                    self.here, self.fix = tuple(spot), None
+                    return True
+            self.doing = 'Waiting for the map to come back'
+            self.beat()
+            self.sleep(15 if k else 3)
         return False
 
     def where_now(self):

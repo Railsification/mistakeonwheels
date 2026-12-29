@@ -701,6 +701,63 @@ class BannerSweepRunTests(unittest.TestCase):
         self.assertGreater(len(sent), 3)
         self.assertTrue(callable(sc.go_to_tile))
 
+    def test_sweep_takes_screenshots_while_the_map_moves(self):
+        import tempfile
+        import time as clock
+
+        class T:
+            size, state, fingers = (600, 960), 2222, True
+
+            def __init__(self):
+                self.x, self.y, self.z = 300.0, 300.0, 0
+
+            def awake_in_game(self): return True
+            def touch(self): return True
+            def my_city(self, rgb): return False
+
+            def zoom(self, out=True):
+                self.z = max(-12, self.z + (1 if out else -1))
+                return True
+
+            def screen(self):
+                img = np.random.default_rng(int(self.x * 7 + self.y * 13)).integers(0, 255, (960, 600, 3), dtype=np.uint8)
+                img[0, 0, :2], img[0, 1, :2] = divmod(int(self.x) + 3000, 256), divmod(int(self.y) + 3000, 256)
+                return img
+
+            def where(self, rgb):
+                return (int(self.x), int(self.y)) if self.z <= -10 else None
+
+            def move(self, dx, dy):
+                self.x += .04 * dx + .04 * dy
+                self.y += -.04 * dx + .04 * dy
+
+            def swipe(self, x1, y1, x2, y2, ms):
+                self.move(x1 - x2, y1 - y2)
+
+            def finger(self, paths, seconds, hold=.07):
+                (x1, y1, x2, y2), = paths
+                for _ in range(6):
+                    self.move((x1 - x2) / 6, (y1 - y2) / 6)
+                    clock.sleep(.003)
+                self.drags = getattr(self, 'drags', 0) + 1
+                return True
+        t = T()
+        said = []
+        sc = scan.Scan(t, tempfile.mkdtemp(), said.append, lambda n: None)
+        spots = []
+
+        def read(rgb, at, off):
+            spot = (int(rgb[0, 0, 0]) * 256 + int(rgb[0, 0, 1]) - 3000, int(rgb[0, 1, 0]) * 256 + int(rgb[0, 1, 1]) - 3000)
+            spots.append(spot)
+            return {'labels': 2 if t.z == -11 else 0, 'spot': list(spot)}
+        got = sc.banners([[48, 46, 52], [49, 46, 52]], read)
+        self.assertGreater(got, 0)
+        self.assertTrue(any('sweeping without stopping' in line for line in said), said)
+        self.assertTrue(any(line.startswith('Pass ') for line in said))
+        self.assertGreater(getattr(t, 'drags', 0), 3)
+        # the views reached the cells asked for: tiles 460-530 across, 480-500 down
+        self.assertTrue(any(455 <= x <= 535 and 475 <= y <= 505 for x, y in spots), spots[-10:])
+
     def test_long_moves_keep_telling_hotbot_ron_is_going(self):
         import tempfile
 
