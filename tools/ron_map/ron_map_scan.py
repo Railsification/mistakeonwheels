@@ -68,7 +68,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.28.0'
+__version__ = '1.29.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -137,10 +137,17 @@ class Tablet:
 
     def call(self, *args, timeout=30, strict=True):
         cmd = [self.adb] + (['-s', self.serial] if self.serial else []) + list(args)
-        try:
-            p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=self.env)
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise TabletError(f'adb did not answer ({type(e).__name__})')
+        tries = 3 if args[:2] == ('exec-out', 'screencap') else 1   # a screenshot is safe to ask for again
+        for k in range(tries):
+            try:
+                p = subprocess.run(cmd, capture_output=True, timeout=timeout, env=self.env)
+                break
+            except subprocess.TimeoutExpired as e:
+                if k + 1 == tries:
+                    raise TabletError(f'adb did not answer ({type(e).__name__})')
+                time.sleep(3)               # adb hiccups now and then on a long sweep
+            except OSError as e:
+                raise TabletError(f'adb did not answer ({type(e).__name__})')
         if p.returncode and (strict or re.search(rb'(?m)^(adb: |error: )', p.stderr)):
             lines = [l for l in p.stderr.decode('utf-8', 'replace').splitlines() if l.strip() and not l.startswith('*')]
             raise TabletError('adb: ' + (' | '.join(lines)[:300] or f'{args[0]} failed ({p.returncode})'))
@@ -1126,7 +1133,8 @@ class Scan:
         targets = sweep_targets(cells, self.off, self.rgb.shape, here=self.here)
         self.report(f'Sweeping {len(targets)} views')
         self.pairs, self.last_got, self.px_since = [], None, np.zeros(2)
-        self.px_total, self.fix = np.zeros(2), None
+        self.px_total, self.fix, self.prev_fix, self.gain = np.zeros(2), None, None, 1.0
+        self.px_raw, self.gains = np.zeros(2), []
         seen, missed, last = 0, 0, {}
         work = queue.Queue(maxsize=8)
         self.stats = lambda: (seen, last)
@@ -1139,12 +1147,14 @@ class Scan:
                 if item is None:
                     work.put(None)          # let the other readers finish too
                     return
-                args, px_then = item
+                args, px_then = item[0], item[1]
+                stops_then = item[2] if len(item) > 2 else None
+                raw_then = item[3] if len(item) > 3 else None
                 try:
                     last = read(*args) or {}
                     seen += int(last.get('labels', 0))
                     if last.get('spot'):    # HotBot read the X:Y off that view
-                        self.fix = (tuple(last['spot']), px_then)
+                        self.fix = (tuple(last['spot']), px_then, stops_then, raw_then)
                 except Exception as e:      # one lost view must not stop the sweep
                     say('view not sent:', e)
         helpers = [threading.Thread(target=sender, daemon=True) for _ in range(READERS)]
@@ -1196,6 +1206,8 @@ class Scan:
         finger = threading.Thread(target=move, daemon=True)
         start, m = np.array(self.here, float), np.array(self.off, float)
         px0 = np.array(getattr(self, 'px_total', np.zeros(2)), float)
+        g = getattr(self, 'gain', 1.0)       # how far the map really goes for a drag like this
+        raw0 = np.array(getattr(self, 'px_raw', np.zeros(2)), float)
         frames, t0 = [], time.monotonic()
         finger.start()
         while finger.is_alive():
@@ -1203,15 +1215,16 @@ class Scan:
             rgb = self.t.screen()
             p = min(1.0, max(0.0, ((a + time.monotonic()) / 2 - t0) / seconds))
             p = p * p * (3 - 2 * p)
-            at = start + m @ np.array([dx * p, 0.0])
-            frames.append((rgb, (int(round(at[0])), int(round(at[1]))), px0 + (dx * p, 0.0)))
+            at = start + m @ np.array([g * dx * p, 0.0])
+            frames.append((rgb, (int(round(at[0])), int(round(at[1]))), px0 + (g * dx * p, 0.0), raw0 + (dx * p, 0.0)))
         finger.join()
         if not done.get('ok'):
             return None
         self.moves += 1
-        self.px_since = getattr(self, 'px_since', np.zeros(2)) + (dx, 0.0)
-        self.px_total = px0 + (dx, 0.0)
-        end = start + m @ np.array([dx, 0.0])
+        self.px_since = getattr(self, 'px_since', np.zeros(2)) + (g * dx, 0.0)
+        self.px_total = px0 + (g * dx, 0.0)
+        self.px_raw = raw0 + (dx, 0.0)
+        end = start + m @ np.array([g * dx, 0.0])
         self.here = (int(round(end[0])), int(round(end[1])))
         self.rgb = frames[-1][0] if frames else self.rgb
         return frames
@@ -1226,7 +1239,7 @@ class Scan:
             return False
         if not frames:
             return False
-        got = [int((read(rgb, at, self.off) or {}).get('labels', 0)) for rgb, at, _ in frames[:4]]
+        got = [int((read(f[0], f[1], self.off) or {}).get('labels', 0)) for f in frames[:4]]
         back = self.moving_frames(-.5 * w)          # back where the test started
         ok = back is not None and bool(got) and max(got) >= max(1, .5 * still)
         self.report(f'Screenshots while the map moves read {", ".join(map(str, got)) or "no"} names '
@@ -1253,13 +1266,14 @@ class Scan:
         gap = lambda a, b: max(abs(a[0] - b[0]), abs(a[1] - b[1]))
         last_sent = None
 
-        def send(rgb, at, px):
+        def send(rgb, at, px, raw=None):
             nonlocal last_sent
             if last_sent is not None and abs(px[0] - last_sent[0]) < SEND_EVERY * w and \
                     abs(px[1] - last_sent[1]) < .5 * h:
                 return                              # this spot is already in a view on its way to HotBot
             try:
-                work.put(((rgb.copy(), at, [list(r) for r in self.off]), np.array(px, float)), timeout=20)
+                work.put(((rgb.copy(), at, [list(r) for r in self.off]), np.array(px, float),
+                          getattr(self, 'stops', 0), None if raw is None else np.array(raw, float)), timeout=20)
                 last_sent = np.array(px, float)
             except queue.Full:
                 say('view skipped, HotBot busy')
@@ -1289,9 +1303,9 @@ class Scan:
                 if frames is None:
                     self.report('The fast touch dropped out: stopping for each view from here')
                     return [t for kk in order[i:] for _, t in sorted(rows[kk])]
-                for rgb, at, px in frames:
-                    send(rgb, at, px)
-                togo -= step
+                for rgb, at, px, raw in frames:
+                    send(rgb, at, px, raw)
+                togo -= step * getattr(self, 'gain', 1.0)   # the map may move less than the finger
                 self.beat()
                 self.use_fix()
             seen, last = self.stats()
@@ -1306,7 +1320,21 @@ class Scan:
         fix, self.fix = getattr(self, 'fix', None), None
         if not fix:
             return
-        spot, px_then = fix
+        spot, px_then = fix[0], np.array(fix[1], float)
+        stops_then = fix[2] if len(fix) > 2 else None
+        raw_then = fix[3] if len(fix) > 3 else None
+        prev, self.prev_fix = getattr(self, 'prev_fix', None), (spot, px_then, stops_then, raw_then)
+        w = self.rgb.shape[1] if getattr(self, 'rgb', None) is not None else 1200
+        if prev and raw_then is not None and prev[3] is not None and prev[2] == stops_then \
+                and abs(raw_then[0] - prev[3][0]) > .4 * w:
+            # only moving drags between these two readings: how far did the map go for the finger's travel?
+            guess = np.array(self.off, float) @ (raw_then - prev[3])
+            real = np.array(spot, float) - np.array(prev[0], float)
+            r = float(real @ guess / max(1e-6, guess @ guess))
+            if .25 < r < 2.0:
+                self.gains = (getattr(self, 'gains', []) + [r])[-15:]
+                if len(self.gains) >= 3:
+                    self.gain = float(np.median(self.gains))
         now = np.array(spot, float) + np.array(self.off, float) @ (self.px_total - px_then)
         self.here, self.blind = (int(round(now[0])), int(round(now[1]))), 0
 
@@ -1356,6 +1384,7 @@ class Scan:
         self.moves += 1
         self.px_since = getattr(self, 'px_since', np.zeros(2)) + (dx, dy)
         self.px_total = getattr(self, 'px_total', np.zeros(2)) + (dx, dy)
+        self.stops = getattr(self, 'stops', 0) + 1
         self.sleep(random.uniform(.7, .9))
 
     def measure(self):

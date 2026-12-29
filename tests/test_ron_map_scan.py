@@ -811,3 +811,13 @@ class BannerSweepRunTests(unittest.TestCase):
         self.assertEqual(sorted(order), sorted(spots))
         walk = lambda seq: sum(max(abs(a[0] - b[0]), abs(a[1] - b[1])) for a, b in zip(seq, seq[1:]))
         self.assertLess(walk(order), walk(spots) / 4)
+
+    def test_ron_learns_how_far_long_drags_really_move_the_map(self):
+        import tempfile
+        sc = scan.Scan(object(), tempfile.mkdtemp(), lambda *a: None, lambda n: None)
+        sc.off, sc.here, sc.stops, sc.px_total = [[.01, 0], [0, .01]], (100, 100), 0, np.zeros(2)
+        for k in range(1, 6):                    # the map goes 0.6 of the way the finger does
+            raw = np.array([800.0 * k, 0.0])
+            sc.fix = ((100 + int(.6 * 8 * k), 100), raw * .6, 0, raw)
+            sc.use_fix()
+        self.assertAlmostEqual(sc.gain, .6, places=1)
