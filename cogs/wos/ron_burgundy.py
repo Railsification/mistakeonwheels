@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.15.1'
+__version__ = '1.16.0'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,8 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.16.0: Alliance Chat is no longer copied into Discord (it is still read for in-game !ron commands and
+/ron chat_recent). Each sweep view reply carries the X:Y HotBot read, so Ron corrects where he is.
 v1.15.1: HotBot reads the game's X:Y off each sweep view and places banners from it.
 v1.15.0: banner sweep resumes: HotBot keeps the banners and the 10-tile cells already covered until a sweep
 finishes, sends only the cells left, and posts banners.json even when a run stops part way.
@@ -591,9 +593,7 @@ def alert_text(title, data):
   if not value:return None
   return '**Ron rescue**\n'+discord.utils.escape_mentions(value[:300])
  if data.get('notice_type') == 'chat_mirror':
-  value=str(data.get('text') or '').strip()
-  if not value:return None
-  return '**WoS Alliance Chat (OCR)**\n'+discord.utils.escape_mentions(value[:350])
+  return None   # Alliance Chat is not copied into Discord; copies queued before 1.16.0 stay silent
  if data.get('notice_type') == 'daily_reset':
   # Plain checklist: no deadline line, no "action required" banner.
   lines = [discord.utils.escape_mentions(' '.join(str(x).split())[:200]) for x in data.get('lines') or []]
@@ -1044,9 +1044,9 @@ class RonBurgundyCog(commands.Cog):
     capabilities['pi_release']=release
    b['bridge_capabilities']=capabilities
   elif kind == 'chat':
-   # The tablet's Alliance Chat is mirrored to every configured guild's own Ron
-   # channels. Replies to in-game commands are decided once per reading, in
-   # _chat_followups(), because there is only one tablet to type with.
+   # Alliance Chat is read for in-game !ron commands and kept for /ron chat_recent.
+   # It is never copied into Discord. Replies to in-game commands are decided once
+   # per reading, in _chat_followups(), because there is only one tablet to type with.
    line=str(data.get('text') or '').strip()
    source=data.get('source')
    observed=parsed_utc(data.get('observed_utc'))
@@ -1060,12 +1060,6 @@ class RonBurgundyCog(commands.Cog):
    b['chat_messages'][ident]={'text':line,'observed_utc':data['observed_utc']}
    if len(b['chat_messages'])>200:
     for old in list(b['chat_messages'])[:-150]:b['chat_messages'].pop(old,None)
-   safe_line=discord.utils.escape_mentions(line.replace('`', chr(39)*1))
-   for cid in dict.fromkeys(self.bot.settings.feature_channels(guild_id,'ron')):
-    key=ident+':'+str(cid)
-    b['deliveries'].setdefault(key,{'id':ident,'channel_id':int(cid),
-     'title':'Alliance Chat','data':{'notice_type':'chat_mirror','text':safe_line},
-     'state':'queued'})
   elif kind == 'event':
    title = data.get('title', '')
    if not safe_title(title):
@@ -2667,8 +2661,10 @@ class RonBurgundyCog(commands.Cog):
    got = await asyncio.get_running_loop().run_in_executor(None, read_view, data)
    found, size, seen = got[0], got[1], (got[2] if len(got) > 2 else [])
    spot = got[3] if len(got) > 3 else None
-   if spot and max(abs(spot[0] - at[0]), abs(spot[1] - at[1])) <= 40:
+   if spot and max(abs(spot[0] - at[0]), abs(spot[1] - at[1])) <= 60:
     at = spot                                   # the game's own X:Y beats Ron's reckoning
+   else:
+    spot = None
   except Exception as exc:
    err('Ron banner sweep: could not read a view: ' + type(exc).__name__)
    return web.json_response({'labels': 0, 'total': 0})
@@ -2682,7 +2678,10 @@ class RonBurgundyCog(commands.Cog):
    save_global_json(MAP_BANNER_DATA, b)
    total = sum(1 for it in b['items'] if it[1] == 'Banner')
   sample = ' '.join(re.sub(r'[^\w\[\]:]', '', t) for t in seen[:8])[:120]
-  return web.json_response({'labels': n, 'total': total, 'words': len(seen), 'sample': sample})
+  reply = {'labels': n, 'total': total, 'words': len(seen), 'sample': sample}
+  if spot:
+   reply['spot'] = [int(spot[0]), int(spot[1])]   # Ron uses it to correct where he thinks he is
+  return web.json_response(reply)
 
  async def rescue(self, request):
   """The Pi's rescue watchdog says what it did to get the tablet back home."""

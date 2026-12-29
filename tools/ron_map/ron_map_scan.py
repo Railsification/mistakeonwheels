@@ -68,7 +68,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.25.5'
+__version__ = '1.26.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1119,6 +1119,7 @@ class Scan:
         targets = sweep_targets(cells, self.off, self.rgb.shape, here=self.here)
         self.report(f'Sweeping {len(targets)} views')
         self.pairs, self.last_got, self.px_since = [], None, np.zeros(2)
+        self.px_total, self.fix = np.zeros(2), None
         seen, missed, last = 0, 0, {}
         work = queue.Queue(maxsize=6)
 
@@ -1128,9 +1129,12 @@ class Scan:
                 item = work.get()
                 if item is None:
                     return
+                args, px_then = item
                 try:
-                    last = read(*item) or {}
+                    last = read(*args) or {}
                     seen += int(last.get('labels', 0))
+                    if last.get('spot'):    # HotBot read the X:Y off that view
+                        self.fix = (tuple(last['spot']), px_then)
                 except Exception as e:      # one lost view must not stop the sweep
                     say('view not sent:', e)
         helper = threading.Thread(target=sender, daemon=True)
@@ -1140,13 +1144,15 @@ class Scan:
                 self.report('Out of time, stopping the sweep here')
                 break
             self.doing = f'View {n + 1} of {len(targets)}: moving to {t[0]}:{t[1]}'
+            self.use_fix()
             if self.go_to_tile(t) is None or self.blind >= 8:
                 if not self.wait_for_map():
                     raise Lost('The map coordinates stopped showing for over 5 minutes' + self.story(),
                                [('What Ron was looking at', self.rgb)])
                 self.blind = 0
             try:
-                work.put((self.rgb.copy(), self.here, [list(r) for r in self.off]), timeout=20)
+                work.put(((self.rgb.copy(), self.here, [list(r) for r in self.off]),
+                          np.array(getattr(self, 'px_total', np.zeros(2)))), timeout=20)
             except queue.Full:              # HotBot is slow: skip this view, the next run picks the cell up
                 say('view skipped, HotBot busy')
             if n % 10 == 0:
@@ -1154,6 +1160,18 @@ class Scan:
         work.put(None)
         helper.join(timeout=600)
         return seen
+
+    def use_fix(self):
+        """Where HotBot read the game's X:Y off an earlier view, put Ron there plus the drags since.
+
+        The X:Y box often doesn't read on the Pi at this zoom, and without this Ron
+        stopped and waited for it on every view."""
+        fix, self.fix = getattr(self, 'fix', None), None
+        if not fix:
+            return
+        spot, px_then = fix
+        now = np.array(spot, float) + np.array(self.off, float) @ (self.px_total - px_then)
+        self.here, self.blind = (int(round(now[0])), int(round(now[1]))), 0
 
     def beat(self):
         """Long moves and waits send a line every 2 minutes, so HotBot never takes the quiet for a hang."""
@@ -1189,6 +1207,7 @@ class Scan:
         self.t.swipe(x, y, x - dx, y - dy, random.randint(380, 520))
         self.moves += 1
         self.px_since = getattr(self, 'px_since', np.zeros(2)) + (dx, dy)
+        self.px_total = getattr(self, 'px_total', np.zeros(2)) + (dx, dy)
         self.sleep(random.uniform(.7, .9))
 
     def measure(self):
@@ -1250,6 +1269,7 @@ class Scan:
         tries = max(tries, int(np.abs(np.array(t, float) - np.array(self.here, float)).max() / per) + 3)
         for k in range(tries):
             self.beat()
+            self.use_fix()
             gap = np.array(t, float) - np.array(self.here, float)
             if np.abs(gap).max() <= 4 and k:
                 return self.here

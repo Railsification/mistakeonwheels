@@ -731,3 +731,16 @@ class BannerSweepRunTests(unittest.TestCase):
         sc.doing = 'View 5 of 9: moving to 1000:100'
         sc.go_to_tile((1000, 100), 40)
         self.assertGreaterEqual(said.count('View 5 of 9: moving to 1000:100'), 3)
+
+    def test_hotbots_reading_puts_ron_back_where_he_really_is(self):
+        import tempfile
+        sc = scan.Scan(object(), tempfile.mkdtemp(), lambda *a: None, lambda n: None)
+        sc.off, sc.here, sc.blind = [[.01, 0], [0, .01]], (500, 500), 7
+        sc.px_total = np.array([300.0, -100.0])
+        sc.fix = ((410, 200), np.array([100.0, 0.0]))   # read off a view taken 200 px of drags ago
+        sc.use_fix()
+        self.assertEqual(sc.here, (412, 199))
+        self.assertEqual(sc.blind, 0)
+        self.assertIsNone(sc.fix)
+        sc.use_fix()                                     # nothing new: Ron stays put
+        self.assertEqual(sc.here, (412, 199))

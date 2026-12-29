@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.6.3'
+__version__ = '1.6.4'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -276,9 +276,10 @@ class RonCogTests(unittest.TestCase):
             b = self.cog._read(gid)
             self.assertTrue(b['bridge_capabilities']['chat_send_calibrated'])
             self.assertEqual(len(b['chat_messages']), 1)
-            self.assertEqual(len([d for d in b['deliveries'].values() if d['title'] == 'Alliance Chat']), 1)
-        self.assertEqual(self.bot.channels[1110].sent, ['**WoS Alliance Chat (OCR)**\nRally at the fortress at 20 UTC'])
-        self.assertEqual(self.bot.channels[2220].sent, ['**WoS Alliance Chat (OCR)**\nRally at the fortress at 20 UTC'])
+            self.assertEqual(len([d for d in b['deliveries'].values() if d['title'] == 'Alliance Chat']), 0)
+        # Alliance Chat is read, never copied into Discord.
+        self.assertEqual(self.bot.channels[1110].sent, [])
+        self.assertEqual(self.bot.channels[2220].sent, [])
 
     def test_chat_send_works_in_a_non_primary_guild_and_is_shared(self):
         msg = run(self.cog._queue_chat_message(222, 'Hello alliance!'))
