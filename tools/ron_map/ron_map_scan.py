@@ -68,7 +68,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.29.0'
+__version__ = '1.29.1'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1111,7 +1111,12 @@ class Scan:
                     self.report(f'Zoom step {step + 1}: the map coordinates stopped showing')
                     step += 1
                     break
-                self.off = self.measure()
+                try:
+                    self.off = self.measure()
+                except Lost:
+                    self.report(f'Zoom step {step + 1}: Ron could not measure the map there')
+                    step += 1
+                    break
                 self.go_to_tile(spot, 20)
             if best:
                 # the furthest-out step that still reads most names: fewer views to sweep
@@ -1129,7 +1134,14 @@ class Scan:
             raise Lost('HotBot could not read any banner names at any zoom' + self.story(),
                        [('What Ron was looking at', self.rgb)])
         self.report(f'Using zoom step {best_step}: {best} names read there')
-        self.off = self.measure()
+        try:
+            self.off = self.measure()
+        except Lost:                         # the closest zoom always measures: sweep from there
+            for _ in range(best_step):
+                self.t.zoom(False)
+                self.sleep(1)
+            self.report(f'Could not measure the map at zoom step {best_step}: using the closest zoom')
+            self.off = self.measure()
         targets = sweep_targets(cells, self.off, self.rgb.shape, here=self.here)
         self.report(f'Sweeping {len(targets)} views')
         self.pairs, self.last_got, self.px_since = [], None, np.zeros(2)
@@ -1404,10 +1416,13 @@ class Scan:
             moved = (dx * 4, dy * 4) if score > .35 else (w * fx, h * fy)
             rows.append(moved)
             cols.append((b[0] - a[0], b[1] - a[1]))
-        if len(rows) < 3:
-            raise Lost('Ron could not measure the map at this zoom' + self.story(), [('What Ron was looking at', self.rgb)])
-        m, *_ = np.linalg.lstsq(np.array(rows, float), np.array(cols, float), rcond=None)
-        return m.T.tolist()                  # tiles = off @ pixels
+        good = [(r, c) for r, c in zip(rows, cols) if c != (0, 0)]   # a drag the X:Y didn't change for tells nothing
+        if len(good) >= 3:
+            m, *_ = np.linalg.lstsq(np.array([g[0] for g in good], float), np.array([g[1] for g in good], float), rcond=None)
+            sv = np.linalg.svd(m, compute_uv=False)
+            if sv.min() > .2 * sv.max() > 0:  # turns pixels into tiles both ways, so it can be undone
+                return m.T.tolist()          # tiles = off @ pixels
+        raise Lost('Ron could not measure the map at this zoom' + self.story(), [('What Ron was looking at', self.rgb)])
 
     def tune(self, got):
         """Sharpen the pixels-to-tiles sum from real moves: each X:Y reading against the drags since the last one."""
@@ -1428,7 +1443,10 @@ class Scan:
             P = np.array([q[0] for q in pairs]).T
             T = np.array([q[1] for q in pairs]).T
             try:
-                self.off = (T @ P.T @ np.linalg.inv(P @ P.T)).tolist()
+                new = T @ P.T @ np.linalg.inv(P @ P.T)
+                sv = np.linalg.svd(new, compute_uv=False)
+                if sv.min() > .2 * sv.max() > 0:   # never a sum that cannot be undone
+                    self.off = new.tolist()
             except np.linalg.LinAlgError:
                 pass
 

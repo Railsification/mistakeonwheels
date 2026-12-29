@@ -821,3 +821,16 @@ class BannerSweepRunTests(unittest.TestCase):
             sc.fix = ((100 + int(.6 * 8 * k), 100), raw * .6, 0, raw)
             sc.use_fix()
         self.assertAlmostEqual(sc.gain, .6, places=1)
+
+    def test_a_measurement_that_cannot_be_undone_is_refused(self):
+        import tempfile
+
+        class T:
+            size, fingers = (600, 960), None
+            def screen(self): return np.zeros((960, 600, 3), np.uint8)
+            def where(self, rgb): return (500, 500)          # the X:Y never changes
+            def swipe(self, *a): pass
+        sc = scan.Scan(T(), tempfile.mkdtemp(), lambda *a: None, lambda n: None)
+        sc.rgb, sc.view = sc.look()
+        with self.assertRaises(scan.Lost):
+            sc.measure()
