@@ -812,25 +812,26 @@ class BannerSweepRunTests(unittest.TestCase):
         walk = lambda seq: sum(max(abs(a[0] - b[0]), abs(a[1] - b[1])) for a, b in zip(seq, seq[1:]))
         self.assertLess(walk(order), walk(spots) / 4)
 
-    def test_ron_learns_how_far_long_drags_really_move_the_map(self):
-        import tempfile
-        sc = scan.Scan(object(), tempfile.mkdtemp(), lambda *a: None, lambda n: None)
-        sc.off, sc.here, sc.stops, sc.px_total = [[.01, 0], [0, .01]], (100, 100), 0, np.zeros(2)
-        for k in range(1, 6):                    # the map goes 0.6 of the way the finger does
-            raw = np.array([800.0 * k, 0.0])
-            sc.fix = ((100 + int(.6 * 8 * k), 100), raw * .6, 0, raw)
-            sc.use_fix()
-        self.assertAlmostEqual(sc.gain, .6, places=1)
 
-    def test_a_measurement_that_cannot_be_undone_is_refused(self):
-        import tempfile
+class AdbRetryTests(unittest.TestCase):
+    def test_a_screenshot_adb_times_out_on_is_asked_for_again(self):
+        import subprocess
+        from unittest import mock
+        t = scan.Tablet.__new__(scan.Tablet)
+        t.adb, t.serial, t.env = 'adb', None, {}
+        ok = subprocess.CompletedProcess([], 0, b'x' * 20, b'')
+        calls = [subprocess.TimeoutExpired('adb', 12), ok]
+        with mock.patch.object(scan.subprocess, 'run', side_effect=lambda *a, **k: (lambda r: (_ for _ in ()).throw(r) if isinstance(r, Exception) else r)(calls.pop(0))), \
+                mock.patch.object(scan.time, 'sleep'):
+            self.assertEqual(t.call('exec-out', 'screencap', timeout=12), b'x' * 20)
 
-        class T:
-            size, fingers = (600, 960), None
-            def screen(self): return np.zeros((960, 600, 3), np.uint8)
-            def where(self, rgb): return (500, 500)          # the X:Y never changes
-            def swipe(self, *a): pass
-        sc = scan.Scan(T(), tempfile.mkdtemp(), lambda *a: None, lambda n: None)
-        sc.rgb, sc.view = sc.look()
-        with self.assertRaises(scan.Lost):
-            sc.measure()
+    def test_a_tap_adb_times_out_on_is_not_sent_twice(self):
+        import subprocess
+        from unittest import mock
+        t = scan.Tablet.__new__(scan.Tablet)
+        t.adb, t.serial, t.env = 'adb', None, {}
+        run = mock.Mock(side_effect=subprocess.TimeoutExpired('adb', 30))
+        with mock.patch.object(scan.subprocess, 'run', run):
+            with self.assertRaises(scan.TabletError):
+                t.call('shell', 'input', 'tap', '1', '2')
+        self.assertEqual(run.call_count, 1)

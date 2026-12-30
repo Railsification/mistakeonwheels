@@ -68,7 +68,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.29.1'
+__version__ = '1.29.2'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -145,7 +145,7 @@ class Tablet:
             except subprocess.TimeoutExpired as e:
                 if k + 1 == tries:
                     raise TabletError(f'adb did not answer ({type(e).__name__})')
-                time.sleep(3)               # adb hiccups now and then on a long sweep
+                time.sleep(3)               # adb hiccups now and then on a long sweep: ask again
             except OSError as e:
                 raise TabletError(f'adb did not answer ({type(e).__name__})')
         if p.returncode and (strict or re.search(rb'(?m)^(adb: |error: )', p.stderr)):
@@ -1111,12 +1111,7 @@ class Scan:
                     self.report(f'Zoom step {step + 1}: the map coordinates stopped showing')
                     step += 1
                     break
-                try:
-                    self.off = self.measure()
-                except Lost:
-                    self.report(f'Zoom step {step + 1}: Ron could not measure the map there')
-                    step += 1
-                    break
+                self.off = self.measure()
                 self.go_to_tile(spot, 20)
             if best:
                 # the furthest-out step that still reads most names: fewer views to sweep
@@ -1134,19 +1129,11 @@ class Scan:
             raise Lost('HotBot could not read any banner names at any zoom' + self.story(),
                        [('What Ron was looking at', self.rgb)])
         self.report(f'Using zoom step {best_step}: {best} names read there')
-        try:
-            self.off = self.measure()
-        except Lost:                         # the closest zoom always measures: sweep from there
-            for _ in range(best_step):
-                self.t.zoom(False)
-                self.sleep(1)
-            self.report(f'Could not measure the map at zoom step {best_step}: using the closest zoom')
-            self.off = self.measure()
+        self.off = self.measure()
         targets = sweep_targets(cells, self.off, self.rgb.shape, here=self.here)
         self.report(f'Sweeping {len(targets)} views')
         self.pairs, self.last_got, self.px_since = [], None, np.zeros(2)
-        self.px_total, self.fix, self.prev_fix, self.gain = np.zeros(2), None, None, 1.0
-        self.px_raw, self.gains = np.zeros(2), []
+        self.px_total, self.fix = np.zeros(2), None
         seen, missed, last = 0, 0, {}
         work = queue.Queue(maxsize=8)
         self.stats = lambda: (seen, last)
@@ -1159,14 +1146,12 @@ class Scan:
                 if item is None:
                     work.put(None)          # let the other readers finish too
                     return
-                args, px_then = item[0], item[1]
-                stops_then = item[2] if len(item) > 2 else None
-                raw_then = item[3] if len(item) > 3 else None
+                args, px_then = item
                 try:
                     last = read(*args) or {}
                     seen += int(last.get('labels', 0))
                     if last.get('spot'):    # HotBot read the X:Y off that view
-                        self.fix = (tuple(last['spot']), px_then, stops_then, raw_then)
+                        self.fix = (tuple(last['spot']), px_then)
                 except Exception as e:      # one lost view must not stop the sweep
                     say('view not sent:', e)
         helpers = [threading.Thread(target=sender, daemon=True) for _ in range(READERS)]
@@ -1218,8 +1203,6 @@ class Scan:
         finger = threading.Thread(target=move, daemon=True)
         start, m = np.array(self.here, float), np.array(self.off, float)
         px0 = np.array(getattr(self, 'px_total', np.zeros(2)), float)
-        g = getattr(self, 'gain', 1.0)       # how far the map really goes for a drag like this
-        raw0 = np.array(getattr(self, 'px_raw', np.zeros(2)), float)
         frames, t0 = [], time.monotonic()
         finger.start()
         while finger.is_alive():
@@ -1227,16 +1210,15 @@ class Scan:
             rgb = self.t.screen()
             p = min(1.0, max(0.0, ((a + time.monotonic()) / 2 - t0) / seconds))
             p = p * p * (3 - 2 * p)
-            at = start + m @ np.array([g * dx * p, 0.0])
-            frames.append((rgb, (int(round(at[0])), int(round(at[1]))), px0 + (g * dx * p, 0.0), raw0 + (dx * p, 0.0)))
+            at = start + m @ np.array([dx * p, 0.0])
+            frames.append((rgb, (int(round(at[0])), int(round(at[1]))), px0 + (dx * p, 0.0)))
         finger.join()
         if not done.get('ok'):
             return None
         self.moves += 1
-        self.px_since = getattr(self, 'px_since', np.zeros(2)) + (g * dx, 0.0)
-        self.px_total = px0 + (g * dx, 0.0)
-        self.px_raw = raw0 + (dx, 0.0)
-        end = start + m @ np.array([g * dx, 0.0])
+        self.px_since = getattr(self, 'px_since', np.zeros(2)) + (dx, 0.0)
+        self.px_total = px0 + (dx, 0.0)
+        end = start + m @ np.array([dx, 0.0])
         self.here = (int(round(end[0])), int(round(end[1])))
         self.rgb = frames[-1][0] if frames else self.rgb
         return frames
@@ -1251,7 +1233,7 @@ class Scan:
             return False
         if not frames:
             return False
-        got = [int((read(f[0], f[1], self.off) or {}).get('labels', 0)) for f in frames[:4]]
+        got = [int((read(rgb, at, self.off) or {}).get('labels', 0)) for rgb, at, _ in frames[:4]]
         back = self.moving_frames(-.5 * w)          # back where the test started
         ok = back is not None and bool(got) and max(got) >= max(1, .5 * still)
         self.report(f'Screenshots while the map moves read {", ".join(map(str, got)) or "no"} names '
@@ -1278,14 +1260,13 @@ class Scan:
         gap = lambda a, b: max(abs(a[0] - b[0]), abs(a[1] - b[1]))
         last_sent = None
 
-        def send(rgb, at, px, raw=None):
+        def send(rgb, at, px):
             nonlocal last_sent
             if last_sent is not None and abs(px[0] - last_sent[0]) < SEND_EVERY * w and \
                     abs(px[1] - last_sent[1]) < .5 * h:
                 return                              # this spot is already in a view on its way to HotBot
             try:
-                work.put(((rgb.copy(), at, [list(r) for r in self.off]), np.array(px, float),
-                          getattr(self, 'stops', 0), None if raw is None else np.array(raw, float)), timeout=20)
+                work.put(((rgb.copy(), at, [list(r) for r in self.off]), np.array(px, float)), timeout=20)
                 last_sent = np.array(px, float)
             except queue.Full:
                 say('view skipped, HotBot busy')
@@ -1315,9 +1296,9 @@ class Scan:
                 if frames is None:
                     self.report('The fast touch dropped out: stopping for each view from here')
                     return [t for kk in order[i:] for _, t in sorted(rows[kk])]
-                for rgb, at, px, raw in frames:
-                    send(rgb, at, px, raw)
-                togo -= step * getattr(self, 'gain', 1.0)   # the map may move less than the finger
+                for rgb, at, px in frames:
+                    send(rgb, at, px)
+                togo -= step
                 self.beat()
                 self.use_fix()
             seen, last = self.stats()
@@ -1332,21 +1313,7 @@ class Scan:
         fix, self.fix = getattr(self, 'fix', None), None
         if not fix:
             return
-        spot, px_then = fix[0], np.array(fix[1], float)
-        stops_then = fix[2] if len(fix) > 2 else None
-        raw_then = fix[3] if len(fix) > 3 else None
-        prev, self.prev_fix = getattr(self, 'prev_fix', None), (spot, px_then, stops_then, raw_then)
-        w = self.rgb.shape[1] if getattr(self, 'rgb', None) is not None else 1200
-        if prev and raw_then is not None and prev[3] is not None and prev[2] == stops_then \
-                and abs(raw_then[0] - prev[3][0]) > .4 * w:
-            # only moving drags between these two readings: how far did the map go for the finger's travel?
-            guess = np.array(self.off, float) @ (raw_then - prev[3])
-            real = np.array(spot, float) - np.array(prev[0], float)
-            r = float(real @ guess / max(1e-6, guess @ guess))
-            if .25 < r < 2.0:
-                self.gains = (getattr(self, 'gains', []) + [r])[-15:]
-                if len(self.gains) >= 3:
-                    self.gain = float(np.median(self.gains))
+        spot, px_then = fix
         now = np.array(spot, float) + np.array(self.off, float) @ (self.px_total - px_then)
         self.here, self.blind = (int(round(now[0])), int(round(now[1]))), 0
 
@@ -1396,7 +1363,6 @@ class Scan:
         self.moves += 1
         self.px_since = getattr(self, 'px_since', np.zeros(2)) + (dx, dy)
         self.px_total = getattr(self, 'px_total', np.zeros(2)) + (dx, dy)
-        self.stops = getattr(self, 'stops', 0) + 1
         self.sleep(random.uniform(.7, .9))
 
     def measure(self):
@@ -1416,13 +1382,10 @@ class Scan:
             moved = (dx * 4, dy * 4) if score > .35 else (w * fx, h * fy)
             rows.append(moved)
             cols.append((b[0] - a[0], b[1] - a[1]))
-        good = [(r, c) for r, c in zip(rows, cols) if c != (0, 0)]   # a drag the X:Y didn't change for tells nothing
-        if len(good) >= 3:
-            m, *_ = np.linalg.lstsq(np.array([g[0] for g in good], float), np.array([g[1] for g in good], float), rcond=None)
-            sv = np.linalg.svd(m, compute_uv=False)
-            if sv.min() > .2 * sv.max() > 0:  # turns pixels into tiles both ways, so it can be undone
-                return m.T.tolist()          # tiles = off @ pixels
-        raise Lost('Ron could not measure the map at this zoom' + self.story(), [('What Ron was looking at', self.rgb)])
+        if len(rows) < 3:
+            raise Lost('Ron could not measure the map at this zoom' + self.story(), [('What Ron was looking at', self.rgb)])
+        m, *_ = np.linalg.lstsq(np.array(rows, float), np.array(cols, float), rcond=None)
+        return m.T.tolist()                  # tiles = off @ pixels
 
     def tune(self, got):
         """Sharpen the pixels-to-tiles sum from real moves: each X:Y reading against the drags since the last one."""
@@ -1443,10 +1406,7 @@ class Scan:
             P = np.array([q[0] for q in pairs]).T
             T = np.array([q[1] for q in pairs]).T
             try:
-                new = T @ P.T @ np.linalg.inv(P @ P.T)
-                sv = np.linalg.svd(new, compute_uv=False)
-                if sv.min() > .2 * sv.max() > 0:   # never a sum that cannot be undone
-                    self.off = new.tolist()
+                self.off = (T @ P.T @ np.linalg.inv(P @ P.T)).tolist()
             except np.linalg.LinAlgError:
                 pass
 
