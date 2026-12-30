@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.16.0'
+__version__ = '1.17.0'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,8 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.17.0: Banner sweep views are read on the Pi (scanner 1.30.0+); HotBot only merges the names it is sent,
+so the sweep no longer uses Railway CPU or uploads screenshots. Pictures from older scanners still work.
 v1.16.0: Alliance Chat is no longer copied into Discord (it is still read for in-game !ron commands and
 /ron chat_recent). Each sweep view reply carries the X:Y HotBot read, so Ron corrects where he is.
 v1.15.1: HotBot reads the game's X:Y off each sweep view and places banners from it.
@@ -2650,7 +2652,8 @@ class RonBurgundyCog(commands.Cog):
    off = [[float(off[0][0]), float(off[0][1])], [float(off[1][0]), float(off[1][1])]]
   except (TypeError, ValueError, IndexError, KeyError):
    raise web.HTTPBadRequest(text='Bad view')
-  data = await self._read_big(request, 12_000_000)
+  pre = getattr(request, 'content_type', '') == 'application/json'   # read on the Pi: just the names come
+  data = await self._read_big(request, 200_000 if pre else 12_000_000)
   if not data:
    raise web.HTTPBadRequest(text='Bad picture')
   async with self._lock:
@@ -2658,7 +2661,13 @@ class RonBurgundyCog(commands.Cog):
    if not m.get('id') or q.get('id') != m['id'] or m.get('state') not in ('queued', 'running'):
     return web.json_response({'stop': True, 'labels': 0})
   try:
-   got = await asyncio.get_running_loop().run_in_executor(None, read_view, data)
+   if pre:
+    d = json.loads(data)
+    got = ([(str(f[0])[:8], str(f[1]), float(f[2]), float(f[3])) for f in d.get('found', [])][:200],
+           (int(d['size'][0]), int(d['size'][1])), [str(t)[:40] for t in d.get('seen', [])][:40],
+           (int(d['spot'][0]), int(d['spot'][1])) if d.get('spot') else None)
+   else:
+    got = await asyncio.get_running_loop().run_in_executor(None, read_view, data)
    found, size, seen = got[0], got[1], (got[2] if len(got) > 2 else [])
    spot = got[3] if len(got) > 3 else None
    if spot and max(abs(spot[0] - at[0]), abs(spot[1] - at[1])) <= 60:

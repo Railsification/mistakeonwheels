@@ -57,6 +57,7 @@ import struct
 import subprocess
 import sys
 import time
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -68,7 +69,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.29.2'
+__version__ = '1.30.0'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -2079,6 +2080,88 @@ def ron_keys():
     return list(dict.fromkeys(v for k, v in sorted(found, key=lambda kv: 'bridge' not in kv[0])))
 
 
+
+# Banner names are read here on the Pi; HotBot only gets the names.
+LABEL_KINDS = ('Banner', 'Farm', 'Sawmill', 'Coal', 'Iron', 'Hq', 'Trap')
+
+
+def parse_labels(words):
+    """[(tag, kind, x, y)] from tesseract words: dicts with text, left, top, width, height.
+
+    A name reads "[TAG]Alliance Banner". Tesseract often loses a bracket or splits the tag off, so
+    "Alliance" is found first and the tag is the letters just before it."""
+    import difflib
+    out = []
+    for w in words:
+        m = re.search(r'A[lI1|i]{1,2}[il1|]a?n[ce]{1,2}', w['text'])
+        if not m:
+            continue
+        h = max(8, w['height'])
+        line = lambda v: abs(v['top'] - w['top']) < .7 * h
+        tag = re.sub(r'[^A-Za-z0-9]', '', w['text'][:m.start()].replace('J', ']').split(']')[0] if ']' in w['text'][:m.start()].replace('J', ']') else w['text'][:m.start()])[-4:]
+        left = w['left']
+        if len(tag) < 2:
+            before = [v for v in words if line(v) and 0 <= w['left'] - (v['left'] + v['width']) < 1.5 * h]
+            if not before:
+                continue
+            v = max(before, key=lambda v: v['left'])
+            tag, left = re.sub(r'[^A-Za-z0-9]', '', v['text'])[-4:], v['left']
+        if len(tag) < 2:
+            continue
+        kind, right = re.sub(r'[^A-Za-z]', '', w['text'][m.end():]), w['left'] + w['width']
+        if not kind:
+            after = sorted((v for v in words if line(v) and 0 <= v['left'] - right < 2.5 * h), key=lambda v: v['left'])
+            if not after:
+                continue
+            kind, right = re.sub(r'[^A-Za-z]', '', after[0]['text']), after[0]['left'] + after[0]['width']
+        best = difflib.get_close_matches(kind.capitalize()[:8], LABEL_KINDS, 1, .5)
+        if not best:
+            continue
+        out.append((tag, best[0], (left + right) / 2, w['top'] + h / 2))
+    return out
+
+
+def tesseract_words(pic, k):
+    """Words tesseract finds on one picture, as dicts with text, left, top, width, height (in screen pixels)."""
+    with tempfile.NamedTemporaryFile(suffix='.png') as f:
+        pic.save(f.name)
+        out = subprocess.run(['tesseract', f.name, 'stdout', '--psm', '11', 'tsv'], capture_output=True,
+                             timeout=120, env={**os.environ, 'OMP_THREAD_LIMIT': '1'}).stdout.decode('utf-8', 'replace')
+    words = []
+    for row in out.splitlines()[1:]:
+        c = row.split('\t')
+        if len(c) >= 12 and c[11].strip():
+            words.append({'text': c[11], 'left': int(c[6]) / k, 'top': int(c[7]) / k,
+                          'width': int(c[8]) / k, 'height': int(c[9]) / k})
+    return words
+
+
+def read_view(rgb):
+    """The banner names on one close-up view, read here on the Pi, three ways (as HotBot read them before).
+
+    Returns [(tag, kind, x, y)], the picture size, the longer words seen, and the X:Y from the bottom bar."""
+    img = Image.fromarray(np.ascontiguousarray(rgb)).convert('RGB')
+    a = np.asarray(img)
+    gray = img.convert('L')
+    passes = ((gray.resize((int(img.width * 1.5), int(img.height * 1.5))), 1.5),     # reads most names
+              (Image.fromarray((255 - a[:, :, 0]).astype(np.uint8)), 1.0),          # yellow and white names
+              (Image.fromarray(np.where(a.max(2) >= 212, 0, 255).astype(np.uint8)), 1.0))
+    found, seen, spot = [], [], None
+    for pic, k in passes:
+        words = tesseract_words(pic, k)
+        seen += [v['text'] for v in words if len(v['text']) > 3 and v['text'] not in seen]
+        if spot is None:
+            low = ' '.join(v['text'] for v in sorted(words, key=lambda v: (round(v['top'] / 20), v['left']))
+                           if v['top'] > .7 * img.height)
+            hit = re.search(r'X\s*[:;.]?\s*(\d{1,4})\D{0,4}Y\s*[:;.]?\s*(\d{1,4})', low)
+            if hit and int(hit.group(1)) < 1200 and int(hit.group(2)) < 1200:
+                spot = (int(hit.group(1)), int(hit.group(2)))
+        for f in parse_labels(words):
+            if not any(g[1] == f[1] and abs(g[2] - f[2]) < 60 and abs(g[3] - f[3]) < 25 for g in found):
+                found.append(f)
+    return found, img.size, seen, spot
+
+
 class HotBot:
     def __init__(self):
         self.key, self.latest = None, ''
@@ -2154,11 +2237,18 @@ class HotBot:
                         time.sleep(wait)
 
     def read(self, ident, rgb, at, off):
-        """Hand one close-up view to HotBot, which reads the banner names on it."""
+        """Read the banner names on one close-up view here on the Pi and send HotBot just the names."""
         q = urllib.parse.urlencode({'id': ident, 'x': at[0], 'y': at[1], 'off': json.dumps(off)})
+        try:
+            found, size, seen, spot = read_view(rgb)     # read on the Pi: no pictures go to HotBot
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            say('view not read on the Pi:', e)
+            return {}
+        body = json.dumps({'found': [list(f) for f in found], 'size': list(size), 'seen': seen[:40],
+                           'spot': list(spot) if spot else None}).encode()
         for wait in (3, 10, None):
             try:
-                return self.call('/ron/map/read?' + q, jpeg(Image.fromarray(np.ascontiguousarray(rgb))), 'image/jpeg', timeout=90)
+                return self.call('/ron/map/read?' + q, body, 'application/json', timeout=60)
             except (OSError, ValueError) as e:
                 say('view not read:', e)
                 if wait is None:

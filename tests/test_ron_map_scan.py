@@ -835,3 +835,41 @@ class AdbRetryTests(unittest.TestCase):
             with self.assertRaises(scan.TabletError):
                 t.call('shell', 'input', 'tap', '1', '2')
         self.assertEqual(run.call_count, 1)
+
+
+class PiReadingTests(unittest.TestCase):
+    def test_names_are_read_on_the_pi_and_only_the_names_go_to_hotbot(self):
+        from unittest import mock
+        hot = scan.HotBot.__new__(scan.HotBot)
+        sent = {}
+
+        def call(path, data=None, kind='application/json', key=None, timeout=60):
+            sent.update(path=path, data=data, kind=kind)
+            return {'labels': 1}
+        hot.call = call
+        found = [('APX', 'Banner', 600.0, 960.0)]
+        with mock.patch.object(scan, 'read_view', return_value=(found, (1200, 1920), ['[APX]Alliance'], (491, 488))):
+            self.assertEqual(hot.read('job1', np.zeros((1920, 1200, 3), np.uint8), (490, 487), [[.02, 0], [0, .02]]), {'labels': 1})
+        self.assertEqual(sent['kind'], 'application/json')
+        body = json.loads(sent['data'])
+        self.assertEqual(body['found'], [['APX', 'Banner', 600.0, 960.0]])
+        self.assertEqual(body['spot'], [491, 488])
+        self.assertLess(len(sent['data']), 2000)          # names, not a picture
+
+    def test_the_pi_reader_finds_a_banner_name(self):
+        import shutil
+        if not shutil.which('tesseract'):
+            self.skipTest('tesseract is not installed here')
+        from PIL import ImageDraw, ImageFont
+        img = scan.Image.new('RGB', (1200, 1920), (40, 60, 90))
+        d = ImageDraw.Draw(img)
+        try:
+            font = ImageFont.truetype('DejaVuSans-Bold.ttf', 34)
+        except OSError:
+            font = ImageFont.load_default()
+        d.text((400, 900), '[APX]Alliance Banner', fill=(255, 255, 255), font=font)
+        d.text((420, 1700), '#2222 X:494 Y:507', fill=(255, 255, 255), font=font)
+        found, size, seen, spot = scan.read_view(np.asarray(img))
+        self.assertEqual(size, (1200, 1920))
+        self.assertTrue(any(f[0] == 'APX' and f[1] == 'Banner' for f in found), found)
+        self.assertEqual(spot, (494, 507))

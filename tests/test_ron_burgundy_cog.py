@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.6.4'
+__version__ = '1.6.5'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -1067,6 +1067,19 @@ class MapScanTests(RonCogTests):
             got = body(run(self.cog.map_read(r)))
         self.assertEqual(got['labels'], 2)
         self.assertEqual(got['total'], 1)
+        # scanner 1.30.0 reads the names on the Pi and sends just them: no picture, no reading here
+        names = json.dumps({'found': [['APX', 'Banner', 300, 960]], 'size': [1200, 1920],
+                            'seen': ['[APX]Alliance', 'Banner'], 'spot': [505, 402]}).encode()
+        with mock.patch.object(ron, 'read_view', side_effect=AssertionError('read on HotBot')):
+            r = FakeRequest(query={'id': job['id'], 'x': '500', 'y': '400', 'off': '[[0.02,0.01],[-0.01,0.02]]'})
+            r.content_type = 'application/json'
+            async def chunks2(n):
+                yield names
+            r.content = types.SimpleNamespace(iter_chunked=chunks2)
+            got = body(run(self.cog.map_read(r)))
+        self.assertEqual(got['labels'], 1)
+        self.assertEqual(got['spot'], [505, 402])
+        self.assertEqual(got['total'], 2)
         sent = []
         async def send(gid, cid, text, data=None, name=None):
             sent.append((text, data, name)); return True
