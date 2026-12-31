@@ -118,20 +118,21 @@ function analyse(full=1){S.fo=S.fo||{};FF=D.F.map((f,i)=>S.fo[i]!=null?[f[0],f[1
  const n=B.length,seen=new Uint8Array(n),q=[],grid=new Map;B.forEach((p,i)=>{const k=(p[0]>>3)*1000+(p[1]>>3);if(!grid.has(k))grid.set(k,[]);grid.get(k).push(i)});
  const near=(x,y,r)=>{const o=[];for(let a=(x-r)>>3;a<=(x+r)>>3;a++)for(let b=(y-r)>>3;b<=(y+r)>>3;b++)for(const i of grid.get(a*1000+b)||[])o.push(i);return o};
  for(const h of M.hq)for(const i of near(h[0],h[1],11))if(!seen[i]&&cheb(B[i][0],B[i][1],h[0],h[1])<=11){seen[i]=1;q.push(i)}
- {/* banners up in game today are joined, by the game's own rule */const tk=new Set((D.al[S.cur]||{b:[]}).b.map(p=>p[0]*SZ+p[1]));B.forEach((p,i)=>{if(!seen[i]&&tk.has(p[0]*SZ+p[1])){seen[i]=1;q.push(i)}})}
+ /* banners up in game today are joined and allowed where they stand, by the game's own rule */const tk=new Set((D.al[S.cur]||{b:[]}).b.map(p=>p[0]*SZ+p[1]));B.forEach((p,i)=>{if(!seen[i]&&tk.has(p[0]*SZ+p[1])){seen[i]=1;q.push(i)}});
  while(q.length){const i=q.pop();for(const j of near(B[i][0],B[i][1],7))if(!seen[j]&&cheb(B[i][0],B[i][1],B[j][0],B[j][1])<=7){seen[j]=1;q.push(j)}}
  const bad=new Map,sft=new Map,dup=new Set,pos=new Set,non=[];
- B.forEach((p,i)=>{const k=p[0]*SZ+p[1];if(pos.has(k))dup.add(i);pos.add(k);const h=hard(p[0],p[1]);if(h)bad.set(i,h);else if(!seen[i])bad.set(i,'Not joined to an HQ');if(!h&&soft(p[0],p[1]))sft.set(i,whoIn(p[0],p[1],3,0));if(!h&&onNode(p[0],p[1]))non.push(i)});
+ B.forEach((p,i)=>{const k=p[0]*SZ+p[1];if(pos.has(k))dup.add(i);pos.add(k);const td=tk.has(k),h=td?0:hard(p[0],p[1]);if(h)bad.set(i,h);else if(!seen[i])bad.set(i,'Not joined to an HQ');if(!h&&!td&&soft(p[0],p[1]))sft.set(i,whoIn(p[0],p[1],3,0));if(!h&&!td&&onNode(p[0],p[1]))non.push(i)});
  const cov=new Uint8Array(D.N.length),cnt={wood:0,meat:0,coal:0,iron:0},con={wood:0,meat:0,coal:0,iron:0};D.N.forEach((nn,i)=>{const r=nodeOwn(i);cov[i]=r;if(r===1)cnt[nn[0]]++;else if(r===2)con[nn[0]]++});
  const offl=f=>f[4]!==S.cur&&isMain(f[4]);
  const reach=FF.map(f=>{if(offl(f))return 0;for(const i of near(f[2],f[3],11))if(seen[i]&&cheb(B[i][0],B[i][1],f[2],f[3])<=11)return 1;for(const h of M.hq)if(cheb(h[0],h[1],f[2],f[3])<=11)return 1;return 0});
  const slot={};for(const s of SLOTS){const fs=FF.map((f,i)=>[f,i]).filter(([f])=>f[0]+' '+f[1]===s);const r=fs.filter(([f,i])=>reach[i]);const rank=([f])=>f[4]===S.cur?0:f[4]==='-'?1:2;r.sort((a,b)=>rank(a)-rank(b));slot[s]={best:r[0]||null}}
  const P=[];bad.forEach((w,i)=>P.push({t:w,x:B[i][0],y:B[i][1],sev:2,bi:i}));dup.forEach(i=>P.push({t:'Two banners on one tile',x:B[i][0],y:B[i][1],sev:1,bi:i}));
  sft.forEach((t,i)=>{if(!bad.has(i))P.push({t:'On '+t.join(', ')+' land, clear it first',x:B[i][0],y:B[i][1],sev:0,bi:i,who:t})});
- const hn=S.cur==='APX'?['Tundra HQ','Icefield HQ']:M.hq.map((h,k)=>'HQ '+(k+1)),hz=S.cur==='APX'?['tundra','icefield']:null;
+ let hn=S.cur==='APX'?['Tundra HQ','Icefield HQ']:M.hq.map((h,k)=>'HQ '+(k+1)),hz=S.cur==='APX'?['tundra','icefield']:null,ti=0;
+ /* whichever APX HQ stands on tundra is the Tundra HQ */if(hz&&M.hq.length===2&&zone(...M.hq[0])==='icefield'&&zone(...M.hq[1])==='tundra'){hn=['Icefield HQ','Tundra HQ'];hz=['icefield','tundra'];ti=1}
  M.hq.forEach((h,k)=>{const z=zone(h[0],h[1]);if(hz?z!==hz[k]:z==='fertile')P.push({t:hn[k]+' is on '+z+' land',x:h[0],y:h[1],sev:2});for(const s of D.S)if(cheb(h[0],h[1],s[2],s[3])<=RU[s[0]]+7){P.push({t:hn[k]+' is in ruins',x:h[0],y:h[1],sev:2});break}const w=rsum(iMO,h[0]-7,h[1]-7,h[0]+7,h[1]+7);if(w)P.push({t:hn[k]+' is on '+whoIn(h[0],h[1],7,1).join(', ')+' land',x:h[0],y:h[1],sev:2})});
  if(!hz&&M.hq.length===2&&zone(...M.hq[0])===zone(...M.hq[1]))P.push({t:'Both HQs are on '+zone(...M.hq[0])+' land',x:M.hq[1][0],y:M.hq[1][1],sev:2});
- if(S.cur==='APX')S.tr.forEach((t,k)=>{let ok=1;for(let b=-1;b<=1;b++)for(let a=-1;a<=1;a++)if(!T[IX(t[0]+a,t[1]+b)])ok=0;if(!ok)P.push({t:'Trap '+(k+1)+' is outside your land',x:t[0],y:t[1],sev:2});const d=cheb(t[0],t[1],M.hq[0][0],M.hq[0][1]);if(d>25)P.push({t:'Trap '+(k+1)+' is '+d+' tiles from the Tundra HQ',x:t[0],y:t[1],sev:0})});
+ if(S.cur==='APX')S.tr.forEach((t,k)=>{let ok=1;for(let b=-1;b<=1;b++)for(let a=-1;a<=1;a++)if(!T[IX(t[0]+a,t[1]+b)])ok=0;if(!ok)P.push({t:'Trap '+(k+1)+' is outside your land',x:t[0],y:t[1],sev:2});const d=cheb(t[0],t[1],M.hq[ti][0],M.hq[ti][1]);if(d>25)P.push({t:'Trap '+(k+1)+' is '+d+' tiles from the Tundra HQ',x:t[0],y:t[1],sev:0})});
  if(n>285)P.push({t:'Over the 285 banner limit by '+(n-285),sev:2});
  for(const s of SLOTS)if(!slot[s].best)P.push({t:'No '+cap(s)+' in reach',sev:1,slot:s});
  for(const i of non)P.push({t:'Sits on a node, move it a tile',x:B[i][0],y:B[i][1],sev:0,bi:i});
@@ -363,9 +364,40 @@ function applyScan(sc){if(!sc||!Array.isArray(sc.banners))return 0;const map=sca
  const HQ=[];for(const t in H)for(const m of merge(H[t],6))HQ.push([t,m[0],m[1]]);const hused=new Set;
  for(const t of Object.keys(BASE0))for(const p of BASE0[t].hq){const L=HQ.filter(q=>ch(p,[q[1],q[2]])<=12);L.forEach(q=>hused.add(q));put(L.length?L[0][0]:t,'hq',[p[0],p[1]])}
  for(const q of HQ)if(!hused.has(q))put(q[0],'hq',[q[1],q[2]]);
+ joinUp(out,R);
  for(const t of Object.keys(out))if(!TAGS.includes(t))TAGS.push(t);
  for(const t of TAGS)D.al[t]=out[t]||{b:[],hq:[]};
  return n}
+/* Every main alliance's land is joined to its HQs in game. Where the read layout leaves a gap, the banners in that
+   gap are that alliance's (names often go unread or misread), so they are given back to it, and where the layout
+   has no banner in a gap at all, the fewest banners that close it are put in. */
+function joinUp(out,R){const MAINS=['APX','CCG','BDS','BOS'],A=[];
+ for(const t in out)for(const p of out[t].b)A.push([p[0],p[1],t]);
+ const G=new Map,gk=(x,y)=>(x>>3)*1000+(y>>3),gadd=i=>{const k=gk(A[i][0],A[i][1]);if(!G.has(k))G.set(k,[]);G.get(k).push(i)};A.forEach((q,i)=>gadd(i));
+ const ch=(x,y,q)=>Math.max(Math.abs(q[0]-x),Math.abs(q[1]-y));
+ const near=(x,y,r)=>{const o=[];for(let a=(x-r)>>3;a<=(x+r)>>3;a++)for(let b=(y-r)>>3;b<=(y+r)>>3;b++)for(const i of G.get(a*1000+b)||[])if(ch(x,y,A[i])<=r)o.push(i);return o};
+ for(const m of MAINS){const other=t=>MAINS.includes(t)&&t!==m;
+  for(const q of R){if(q[0]!==m)continue;let bi=-1,bd=99;for(const i of near(q[1],q[2],5)){const d=ch(q[1],q[2],A[i]);if(d<bd){bd=d;bi=i}}
+   if(bi>=0&&A[bi][2]!==m&&!other(A[bi][2]))A[bi][2]=m}
+  const hq=(out[m]||{hq:[]}).hq;if(!hq.length)continue;
+  const spots=(a,b,k)=>{const o=[];for(let s=1;s<=k;s++)o.push([Math.round(a[0]+(b[0]-a[0])*s/(k+1)),Math.round(a[1]+(b[1]-a[1])*s/(k+1))]);return o};
+  const gapK=(a,b)=>{const d=ch(a[0],a[1],b);return d<=8?0:Math.ceil(d/8)-1};
+  const clear=P=>P.every(p=>near(p[0],p[1],6).every(i=>!other(A[i][2])));
+  const dist=[],prev=[],Q=[];const push=(i,d)=>{(Q[d]=Q[d]||[]).push(i)};
+  const relax=()=>{for(let d=0;d<Q.length;d++){const L=Q[d];if(!L)continue;while(L.length){const i=L.pop();if(dist[i]!==d)continue;
+    for(const j of near(A[i][0],A[i][1],24)){if(j===i||other(A[j][2]))continue;const k=gapK(A[i],A[j]);const c=d+k+(A[j][2]===m?0:1);
+     if(c<(dist[j]??1e9)&&c<=40){if(k&&!clear(spots(A[i],A[j],k)))continue;dist[j]=c;prev[j]=i;push(j,c)}}}}Q.length=0};
+  for(const h of hq)for(const i of near(h[0],h[1],18)){   /* an HQ's name sits a few tiles off its middle */if(other(A[i][2]))continue;const c=A[i][2]===m?0:1;if(c<(dist[i]??1e9)){dist[i]=c;prev[i]=-1;push(i,c)}}
+  relax();
+  for(let round=0;round<300;round++){let best=-1;A.forEach((q,i)=>{if(q[2]===m&&dist[i]>0&&dist[i]<=8&&(best<0||dist[i]<dist[best]))best=i});if(best<0)break;
+   for(let i=best;i>=0&&dist[i]>0;i=prev[i]){const pi=prev[i];A[i][2]=m;dist[i]=0;push(i,0);
+    if(pi>=0){const k=gapK(A[pi],A[i]);for(const p of spots(A[pi],A[i],k)){A.push([p[0],p[1],m]);const n=A.length-1;gadd(n);dist[n]=0;prev[n]=-1;push(n,0)}}}
+   relax()}
+  // what still can't reach an HQ isn't this alliance's in game (a misread name): it goes back to the layout's owner
+  const bt=new Map;for(const t in BASE0)for(const p of BASE0[t].b)bt.set(p[0]*SZ+p[1],t);
+  A.forEach((q,i)=>{if(q[2]===m&&dist[i]!==0){const t=bt.get(q[0]*SZ+q[1]);q[2]=t&&t!==m?t:null}})}
+ for(let i=A.length-1;i>=0;i--)if(!A[i][2])A.splice(i,1);
+ for(const t in out)out[t].b=[];for(const q of A){if(!out[q[2]])out[q[2]]={b:[],hq:[]};out[q[2]].b.push([q[0],q[1]])}}
 // boot
 const size=()=>{const f=W===1;W=c.clientWidth;H=c.clientHeight;R=Math.min(devicePixelRatio||1,2.5);c.width=W*R;c.height=H*R;if(f)go([95,1000,90,560]);dq()};
 try{const s0=JSON.parse(localStorage.getItem('st2222'));if(s0&&s0.v===3&&s0.al){S=s0;if(S.scan)window.SN=applyScan(S.scan);
