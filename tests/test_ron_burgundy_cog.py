@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.6.5'
+__version__ = '1.6.6'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -1042,6 +1042,22 @@ class MapScanTests(RonCogTests):
         self.assertIsNone(poll(ron.MAP_SCANNER_MIN))
         self.assertIsNone(poll('99.0.0'))
         self.assertEqual(self.cog._map_read()['state'], 'completed')
+
+    def test_planner_link_serves_the_page_and_the_latest_banners(self):
+        if not hasattr(ron.web, 'Response'):
+            self.skipTest('real aiohttp is needed')
+        with self.assertRaises(ron.web.HTTPNotFound):            # no scan yet
+            run(self.cog.planner_banners(FakeRequest()))
+        ron.save_global_json(ron.MAP_BANNER_DATA, {'scan': 'm1', 'complete': True,
+                             'items': [['APX', 'Banner', 494.2, 507.0, 1, 1], ['nom', 'Farm', 300, 500, 1, 1]]})
+        got = json.loads(run(self.cog.planner_banners(FakeRequest())).body)
+        self.assertEqual(got['banners'], [['APX', 494, 507]])
+        self.assertEqual(got['other'], [['nom', 'Farm', 300, 500]])
+        again = json.loads(run(self.cog.planner_banners(FakeRequest())).body)
+        self.assertEqual(again['made'], got['made'])               # the same scan keeps its time
+        page = run(self.cog.planner_page(FakeRequest()))
+        self.assertTrue(str(page._path).endswith('territory_planner.html'))
+        self.assertIn('/map/banners.json', page._path.read_text('utf-8'))
 
     def test_banner_sweep_only_when_asked_and_posts_banners_json(self):
         from unittest import mock

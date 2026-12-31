@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.17.0'
+__version__ = '1.18.0'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,8 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.18.0: The territory planner is served at HotBot's own /map link, so anyone can open it without a Claude
+account, and it loads the latest banner scan from /map/banners.json by itself.
 v1.17.0: Banner sweep views are read on the Pi (scanner 1.30.0+); HotBot only merges the names it is sent,
 so the sweep no longer uses Railway CPU or uploads screenshots. Pictures from older scanners still work.
 v1.16.0: Alliance Chat is no longer copied into Discord (it is still read for in-game !ron commands and
@@ -868,6 +870,8 @@ class RonBurgundyCog(commands.Cog):
    web.post('/ron/map/zip', self.map_zip),
    web.get('/ron/map/file/{name}', self.map_file),
    web.post('/ron/map/read', self.map_read),
+   web.get('/map', self.planner_page),                 # anyone with the link, no Claude account needed
+   web.get('/map/banners.json', self.planner_banners),
   ])
   runner = web.AppRunner(app, access_log=None)
   await runner.setup()
@@ -2684,6 +2688,7 @@ class RonBurgundyCog(commands.Cog):
    b['scan'] = m['id']
    n = merge_labels(b['items'], found, at, off, size)
    b['covered'] = sorted(set(b.get('covered', [])) | covered_cells(at, off, size))
+   b['made'] = utcnow()
    save_global_json(MAP_BANNER_DATA, b)
    total = sum(1 for it in b['items'] if it[1] == 'Banner')
   sample = ' '.join(re.sub(r'[^\w\[\]:]', '', t) for t in seen[:8])[:120]
@@ -2868,6 +2873,25 @@ class RonBurgundyCog(commands.Cog):
    m['zip'] = z
    self._map_save(m)
   return web.json_response({'ok': True})
+
+ async def planner_page(self, request):
+  """The State 2222 territory planner page, for anyone with the link."""
+  page = Path(__file__).resolve().with_name('territory_planner.html')
+  if not page.is_file():
+   raise web.HTTPNotFound()
+  return web.FileResponse(page, headers={'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300'})
+
+ async def planner_banners(self, request):
+  """The latest banners Ron read, in the shape the planner loads. Read only."""
+  async with self._lock:
+   b = load_global_json(MAP_BANNER_DATA, {})
+   if not isinstance(b, dict) or not b.get('items'):
+    raise web.HTTPNotFound()
+   if not b.get('made'):                       # stamped once, so the planner knows when the scan changes
+    b['made'] = utcnow()
+    save_global_json(MAP_BANNER_DATA, b)
+  return web.Response(body=banners_file(b['items'], b['made']), content_type='application/json',
+                      headers={'Cache-Control': 'public, max-age=60'})
 
  async def map_file(self, request):
   """Download by its unguessable name. No listing, no other files."""
