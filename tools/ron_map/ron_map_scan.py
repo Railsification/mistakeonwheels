@@ -69,7 +69,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.30.0'
+__version__ = '1.30.1'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
 SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
           'tools/ron_map/ron_map_scan.py')
@@ -1138,6 +1138,7 @@ class Scan:
         seen, missed, last = 0, 0, {}
         work = queue.Queue(maxsize=8)
         self.stats = lambda: (seen, last)
+        self.covered, self.cells = set(), cells
         self.ask_hotbot = read
 
         def sender():                      # HotBot reads while Ron keeps moving
@@ -1153,8 +1154,12 @@ class Scan:
                     seen += int(last.get('labels', 0))
                     if last.get('spot'):    # HotBot read the X:Y off that view
                         self.fix = (tuple(last['spot']), px_then)
+                    if last:                # the cells this view really showed, as HotBot counts them
+                        self.covered |= covered_cells(last.get('spot') or args[1], args[2], args[0].shape[1::-1])
                 except Exception as e:      # one lost view must not stop the sweep
                     say('view not sent:', e)
+                finally:
+                    work.task_done()
         helpers = [threading.Thread(target=sender, daemon=True) for _ in range(READERS)]
         for helper in helpers:
             helper.start()
@@ -1171,11 +1176,14 @@ class Scan:
                     raise Lost('The map coordinates stopped showing for over 5 minutes' + self.story(),
                                [('What Ron was looking at', self.rgb)])
                 self.blind = 0
-            try:
-                work.put(((self.rgb.copy(), self.here, [list(r) for r in self.off]),
-                          np.array(getattr(self, 'px_total', np.zeros(2)))), timeout=20)
-            except queue.Full:              # HotBot is slow: skip this view, the next run picks the cell up
-                say('view skipped, HotBot busy')
+            item = ((self.rgb.copy(), self.here, [list(r) for r in self.off]),
+                    np.array(getattr(self, 'px_total', np.zeros(2))))
+            while True:                     # never drop a view: the Pi reads slower than Ron moves
+                try:
+                    work.put(item, timeout=20)
+                    break
+                except queue.Full:
+                    self.beat()
             if n % 10 == 0:
                 self.report(f'View {n + 1} of {len(targets)}, {seen} names read, {last.get("total", 0)} banners so far')
         work.put(None)
@@ -1266,11 +1274,13 @@ class Scan:
             if last_sent is not None and abs(px[0] - last_sent[0]) < SEND_EVERY * w and \
                     abs(px[1] - last_sent[1]) < .5 * h:
                 return                              # this spot is already in a view on its way to HotBot
-            try:
-                work.put(((rgb.copy(), at, [list(r) for r in self.off]), np.array(px, float)), timeout=20)
-                last_sent = np.array(px, float)
-            except queue.Full:
-                say('view skipped, HotBot busy')
+            while True:                             # never drop a view: a dropped one leaves a hole
+                try:
+                    work.put(((rgb.copy(), at, [list(r) for r in self.off]), np.array(px, float)), timeout=20)
+                    last_sent = np.array(px, float)
+                    return
+                except queue.Full:
+                    self.beat()
 
         for i, k in enumerate(order):
             row = [t for _, t in sorted(rows[k])]
@@ -1304,7 +1314,18 @@ class Scan:
                 self.use_fix()
             seen, last = self.stats()
             self.report(f'Pass {i + 1} of {len(order)}, {seen} names read, {last.get("total", 0)} banners so far')
-        return []
+        # Passes done: go back for the cells no view showed (gaps between passes, map edges) in this same run.
+        self.doing = 'Reading the last views of the passes'
+        while work.unfinished_tasks:
+            self.beat()
+            time.sleep(2)
+        left = cells_still_to_do(self.cells, self.covered)
+        if not left:
+            return []
+        spots = sweep_targets(left, self.off, self.rgb.shape, here=self.here)
+        self.report(f'Passes done. {sum(r[2] - r[1] + 1 for r in left)} cells were missed: '
+                    f'going back for them ({len(spots)} views)')
+        return spots
 
     def use_fix(self):
         """Where HotBot read the game's X:Y off an earlier view, put Ron there plus the drags since.
@@ -1926,6 +1947,41 @@ class Scan:
 
 BANNER_SPOTS = ((491, 488), (494, 507), (742, 421))   # APX banners in view here on 19 Dec
 USABLE = (.06, .14, .94, .80)     # the part of the screen clear of the game's bars and buttons, as fractions
+
+
+def covered_cells(at, off, size, cell=10):
+    """10-tile cells whose middle was inside the usable part of one view (the same sum HotBot uses)."""
+    w, h = size
+    m = np.array(off, float)
+    try:
+        inv = np.linalg.inv(m)
+    except np.linalg.LinAlgError:
+        return set()
+    x0, y0, x1, y1 = USABLE
+    corners = [m @ np.array([x * w - w / 2, y * h - h / 2]) + np.array(at, float) for x in (x0, x1) for y in (y0, y1)]
+    lo, hi = np.min(corners, 0), np.max(corners, 0)
+    out = set()
+    for cy in range(max(0, int(lo[1] // cell)), min(119, int(hi[1] // cell)) + 1):
+        for cx in range(max(0, int(lo[0] // cell)), min(119, int(hi[0] // cell)) + 1):
+            px = inv @ (np.array([(cx + .5) * cell, (cy + .5) * cell]) - np.array(at, float)) + np.array([w / 2, h / 2])
+            if x0 * w <= px[0] <= x1 * w and y0 * h <= px[1] <= y1 * h:
+                out.add(f'{cx},{cy}')
+    return out
+
+
+def cells_still_to_do(runs, done):
+    """Land cell runs [[row, first, last]] without the cells in done ('x,y' strings)."""
+    out = []
+    for row, a, b in runs:
+        start = None
+        for c in range(a, b + 2):
+            keep = c <= b and f'{c},{row}' not in done
+            if keep and start is None:
+                start = c
+            elif not keep and start is not None:
+                out.append([row, start, c - 1])
+                start = None
+    return out
 
 
 def sweep_targets(cells, off, shape, cell=10, here=None):

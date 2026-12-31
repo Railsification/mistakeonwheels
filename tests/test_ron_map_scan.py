@@ -873,3 +873,12 @@ class PiReadingTests(unittest.TestCase):
         self.assertEqual(size, (1200, 1920))
         self.assertTrue(any(f[0] == 'APX' and f[1] == 'Banner' for f in found), found)
         self.assertEqual(spot, (494, 507))
+
+    def test_the_cells_no_view_showed_are_found_for_going_back(self):
+        off, size = [[.02, .02], [-.02, .02]], (1200, 1920)
+        seen = scan.covered_cells((500, 500), off, size)
+        self.assertIn('50,50', seen)
+        left = scan.cells_still_to_do([[50, 40, 60]], seen)
+        self.assertTrue(left)
+        self.assertFalse(any(r[1] <= 50 <= r[2] for r in left))
+        self.assertEqual(scan.cells_still_to_do([[50, 50, 50]], {'50,50'}), [])
