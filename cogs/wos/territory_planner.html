@@ -25,9 +25,7 @@ label.n{display:flex;align-items:center;gap:10px;margin:8px 0}label.n input{widt
 #toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:var(--t);color:var(--bg);padding:9px 16px;border-radius:10px;font-weight:600;font-size:14.5px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:9;max-width:90vw;text-align:center}
 @media(max-width:560px){.cards{grid-template-columns:repeat(2,1fr)}.rat{grid-template-columns:repeat(2,1fr)}.tb button{padding:0 9px}}
 :focus-visible{outline:2px solid #fff;outline-offset:2px}
-</style>
-.ratio label.n{flex:1 1 64px;margin:0}.ratio input{width:100%;box-sizing:border-box}#shall button{font-size:13px;min-height:36px}
-
+.ratio label.n{flex:1 1 64px;margin:0}.ratio input{width:100%;box-sizing:border-box}#shall button{font-size:13px;min-height:36px}</style>
 <style>.pick{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 -14px;padding:10px 14px 0;background:var(--p)}.pick select{background:var(--p2);color:var(--t);border:1px solid var(--l);border-radius:10px;min-height:44px;padding:0 10px;font:inherit;font-weight:600}
 .chips{display:flex;flex-wrap:wrap;gap:6px}.chips button{background:var(--p2);border:1px solid var(--l);color:var(--t);border-radius:999px;min-height:38px;padding:0 13px;font:inherit;font-size:14px;cursor:pointer}.chips button[aria-pressed=true]{background:var(--t);color:var(--bg);font-weight:600}</style></head><body>
 <div id="w"><canvas id="c" tabindex="0" aria-label="Territory map"></canvas><div id="hint" aria-live="polite"></div>
@@ -120,7 +118,7 @@ function analyse(full=1){S.fo=S.fo||{};FF=D.F.map((f,i)=>S.fo[i]!=null?[f[0],f[1
  const n=B.length,seen=new Uint8Array(n),q=[],grid=new Map;B.forEach((p,i)=>{const k=(p[0]>>3)*1000+(p[1]>>3);if(!grid.has(k))grid.set(k,[]);grid.get(k).push(i)});
  const near=(x,y,r)=>{const o=[];for(let a=(x-r)>>3;a<=(x+r)>>3;a++)for(let b=(y-r)>>3;b<=(y+r)>>3;b++)for(const i of grid.get(a*1000+b)||[])o.push(i);return o};
  for(const h of M.hq)for(const i of near(h[0],h[1],11))if(!seen[i]&&cheb(B[i][0],B[i][1],h[0],h[1])<=11){seen[i]=1;q.push(i)}
- if(S.cur!=='APX'){const tk=new Set((D.al[S.cur]||{b:[]}).b.map(p=>p[0]*SZ+p[1]));B.forEach((p,i)=>{if(!seen[i]&&tk.has(p[0]*SZ+p[1])){seen[i]=1;q.push(i)}})}
+ {/* banners up in game today are joined, by the game's own rule */const tk=new Set((D.al[S.cur]||{b:[]}).b.map(p=>p[0]*SZ+p[1]));B.forEach((p,i)=>{if(!seen[i]&&tk.has(p[0]*SZ+p[1])){seen[i]=1;q.push(i)}})}
  while(q.length){const i=q.pop();for(const j of near(B[i][0],B[i][1],7))if(!seen[j]&&cheb(B[i][0],B[i][1],B[j][0],B[j][1])<=7){seen[j]=1;q.push(j)}}
  const bad=new Map,sft=new Map,dup=new Set,pos=new Set,non=[];
  B.forEach((p,i)=>{const k=p[0]*SZ+p[1];if(pos.has(k))dup.add(i);pos.add(k);const h=hard(p[0],p[1]);if(h)bad.set(i,h);else if(!seen[i])bad.set(i,'Not joined to an HQ');if(!h&&soft(p[0],p[1]))sft.set(i,whoIn(p[0],p[1],3,0));if(!h&&onNode(p[0],p[1]))non.push(i)});
@@ -332,14 +330,41 @@ function scanTags(sc){const K=new Set(Object.keys(D.al)),st=t=>String(t).replace
  const near=c=>{if(good.includes(c))return c;const ci=good.filter(g=>g.toLowerCase()===c.toLowerCase());if(ci.length)return ci.sort((a,b)=>n[b]-n[a])[0];
   if(c.length===3){const m=good.filter(g=>[0,1,2].filter(i=>g[i].toLowerCase()!==c[i].toLowerCase()).length===1&&n[g]>=10);if(m.length===1)return m[0]}
   return K.has(c)?c:null};
- const map={};for(const t in first)map[t]=near(first[t]);return map}
-function applyScan(sc){if(!sc||!Array.isArray(sc.banners))return 0;const map=scanTags(sc),by={},Q=[];let n=0;
- const lost=[];for(const r of sc.banners){if(!Array.isArray(r)||r.length<3)continue;const p=[+r[1],+r[2]];Q.push(p);const t=map[r[0]];if(!t){lost.push(p);continue}(by[t]=by[t]||[]).push(p);n++}
- for(const p of lost){let bt=null,bd=9;for(const t in by)for(const q of by[t]){const d=Math.max(Math.abs(q[0]-p[0]),Math.abs(q[1]-p[1]));if(d<bd){bd=d;bt=t}}if(bt){by[bt].push(p);n++}}
- for(const r of sc.other||[]){if(String(r[1])==='Hq'){const t=map[r[0]];if(t)(by['#hq'+t]=by['#hq'+t]||[]).push([+r[2],+r[3]])}}
- for(const t of Object.keys(by)){if(t.startsWith('#'))continue;if(!D.al[t]){D.al[t]={b:[],hq:[]};TAGS.push(t)}}
- const seen=p=>Q.some(q=>Math.max(Math.abs(q[0]-p[0]),Math.abs(q[1]-p[1]))<=10);
- for(const t of TAGS){const a=D.al[t];a.b=a.b.filter(p=>!seen(p)).concat((by[t]||[]).map(p=>[...p]));const h=by['#hq'+t];if(h)a.hq=a.hq.filter(p=>!seen(p)).concat(h.map(p=>[...p]))}
+ // a name read an eighth as often as one it is a letter off (APK, APx, 1PX beside APX) is that name
+ const big=Object.keys(n).filter(c=>c.length===3&&n[c]>=20),lc=x=>x.toLowerCase();
+ const fold=c=>{if(!c||!n[c])return c;const small=g=>g!==c&&n[c]*8<=n[g];const f=c.length===2?big.filter(g=>small(g)&&(lc(g).slice(1)===lc(c)||lc(g).slice(0,2)===lc(c))):c.length===3?big.filter(g=>small(g)&&(lc(g)===lc(c)||[0,1,2].filter(i=>lc(g[i])!==lc(c[i])).length===1)):[];
+  return f.length===1?f[0]:f.length>1?f.sort((a,b)=>n[b]-n[a])[0]:c};
+ const map={};for(const t in first){const c=near(first[t]);map[t]=fold(c)}return map}
+// Ron's scan -> today's layout. Where banners stand comes from the tile-exact layout read off the map
+// pictures (16 Dec); Ron's scan says whose each one is (the names it read within 4 tiles), and adds the
+// banners it saw where that layout has none. A screenshot's X:Y is often a few tiles out and about half
+// the names on a screen read, so the scan alone would scatter and break every alliance's roads.
+let BASE0=null;
+function applyScan(sc){if(!sc||!Array.isArray(sc.banners))return 0;const map=scanTags(sc);if(!BASE0)BASE0=clone(D.al);
+ const inMap=(x,y)=>x>=4&&y>=4&&x<SZ-4&&y<SZ-4,ch=(a,b)=>Math.max(Math.abs(a[0]-b[0]),Math.abs(a[1]-b[1]));
+ const raw={},lost=[],H={};
+ for(const r of sc.banners){if(!Array.isArray(r)||r.length<3)continue;const x=+r[1],y=+r[2];if(!inMap(x,y))continue;const t=map[r[0]];if(t)(raw[t]=raw[t]||[]).push([x,y]);else lost.push([x,y])}
+ for(const r of sc.other||[]){if(String(r[1])!=='Hq')continue;const t=map[r[0]],x=+r[2],y=+r[3];if(t&&inMap(x,y))(H[t]=H[t]||[]).push([x,y])}
+ const merge=(P,r)=>{const used=new Array(P.length).fill(0),out=[];for(let i=0;i<P.length;i++){if(used[i])continue;const g=[P[i]];used[i]=1;
+   for(let k=0;k<g.length;k++)for(let j=0;j<P.length;j++)if(!used[j]&&ch(P[j],g[k])<=r){used[j]=1;g.push(P[j])}
+   out.push([Math.round(g.reduce((a,p)=>a+p[0],0)/g.length),Math.round(g.reduce((a,p)=>a+p[1],0)/g.length),g.length])}return out};
+ const R=[];for(const t in raw)for(const m of merge(raw[t],3))R.push([t,m[0],m[1],m[2]]);   // one entry per banner Ron read, with how many reads
+ const grid=new Map,gk=(x,y)=>(x>>3)*1000+(y>>3),add=(G,q,x,y)=>{const k=gk(x,y);if(!G.has(k))G.set(k,[]);G.get(k).push(q)};
+ const near=(G,x,y,r,X,Y)=>{const o=[];for(let a=(x-r)>>3;a<=(x+r)>>3;a++)for(let b=(y-r)>>3;b<=(y+r)>>3;b++)for(const q of G.get(a*1000+b)||[])if(Math.max(Math.abs(X(q)-x),Math.abs(Y(q)-y))<=r)o.push(q);return o};
+ for(const q of R)add(grid,q,q[1],q[2]);
+ const out={},put=(t,k,p)=>{if(!out[t])out[t]={b:[],hq:[]};out[t][k].push(p)},used=new Set,bgrid=new Map;let n=0;
+ for(const t of Object.keys(BASE0))for(const p of BASE0[t].b){const L=near(grid,p[0],p[1],4,q=>q[1],q=>q[2]);let nt=t;
+  if(L.length){const ct={};for(const q of L){ct[q[0]]=(ct[q[0]]||0)+q[3]/(1+ch(p,[q[1],q[2]]));used.add(q)}nt=Object.keys(ct).sort((a,b)=>ct[b]-ct[a])[0];n++}
+  put(nt,'b',[p[0],p[1]]);add(bgrid,[p[0],p[1]],p[0],p[1])}
+ // banners Ron saw where that layout has none: kept only where they join that alliance's land (every banner does in game)
+ const mine=t=>(out[t]||{b:[]}).b;let more=true;const todo=R.filter(q=>!used.has(q));
+ while(more){more=false;for(const q of todo){if(q.done)continue;if(near(bgrid,q[1],q[2],6,p=>p[0],p=>p[1]).length){q.done=1;continue}
+   if(!mine(q[0]).some(p=>ch(p,[q[1],q[2]])<=8))continue;put(q[0],'b',[q[1],q[2]]);add(bgrid,[q[1],q[2]],q[1],q[2]);q.done=1;n++;more=true}}
+ const HQ=[];for(const t in H)for(const m of merge(H[t],6))HQ.push([t,m[0],m[1]]);const hused=new Set;
+ for(const t of Object.keys(BASE0))for(const p of BASE0[t].hq){const L=HQ.filter(q=>ch(p,[q[1],q[2]])<=12);L.forEach(q=>hused.add(q));put(L.length?L[0][0]:t,'hq',[p[0],p[1]])}
+ for(const q of HQ)if(!hused.has(q))put(q[0],'hq',[q[1],q[2]]);
+ for(const t of Object.keys(out))if(!TAGS.includes(t))TAGS.push(t);
+ for(const t of TAGS)D.al[t]=out[t]||{b:[],hq:[]};
  return n}
 // boot
 const size=()=>{const f=W===1;W=c.clientWidth;H=c.clientHeight;R=Math.min(devicePixelRatio||1,2.5);c.width=W*R;c.height=H*R;if(f)go([95,1000,90,560]);dq()};
