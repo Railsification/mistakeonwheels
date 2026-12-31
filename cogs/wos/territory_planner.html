@@ -90,7 +90,7 @@ const colOf=t=>t===S.cur?'#4aa3ff':MC[t]&&isMain(t)?MC[t]:isMain(t)?HUE(t):opt.c
 let S,hist=[],fut=[],mode='look',opt={diff:0,cola:0,nod:0};
 const clone=s=>JSON.parse(JSON.stringify(s));
 const todayAl=()=>{const o={};for(const t of TAGS)o[t]={b:D.al[t].b.map(p=>[...p]),hq:D.al[t].hq.map(p=>[...p])};return o};
-function fresh(){return{v:3,scan:null,cur:'APX',main:['APX','CCG','BDS','BOS'],al:todayAl(),tr:D.tr.map(p=>[...p]),gn:{APX:275}}}
+function fresh(){return{v:3,lv:2,scan:null,cur:'APX',main:['APX','CCG','BDS','BOS'],al:todayAl(),tr:D.tr.map(p=>[...p]),gn:{APX:275}}}
 const isMain=t=>S.main.includes(t),me=()=>S.al[S.cur];
 function push(){hist.push(clone(S));if(hist.length>60)hist.shift();fut=[];S.edited=true}
 function save(){try{localStorage.setItem('st2222',JSON.stringify(S))}catch(e){}}
@@ -368,7 +368,8 @@ function applyScan(sc){if(!sc||!Array.isArray(sc.banners))return 0;const map=sca
  return n}
 // boot
 const size=()=>{const f=W===1;W=c.clientWidth;H=c.clientHeight;R=Math.min(devicePixelRatio||1,2.5);c.width=W*R;c.height=H*R;if(f)go([95,1000,90,560]);dq()};
-try{const s0=JSON.parse(localStorage.getItem('st2222'));if(s0&&s0.v===3&&s0.al){S=s0;if(S.scan)window.SN=applyScan(S.scan)}}catch(e){}
+try{const s0=JSON.parse(localStorage.getItem('st2222'));if(s0&&s0.v===3&&s0.al){S=s0;if(S.scan)window.SN=applyScan(S.scan);
+ if(S.lv!==2){const keep={main:S.main,cur:S.cur,ratio:S.ratio,shared:S.shared,scan:S.scan};S=Object.assign(fresh(),keep);S.lv=2}}}catch(e){}   /* layouts made before the scan was read properly start again from today */
 if(!S){S=fresh();S.al.APX={b:D.plan.b.map(p=>[...p]),hq:D.plan.hq.map(p=>[...p])};S.tr=D.plan.tr.map(p=>[...p])}
 for(const t of TAGS)if(!S.al[t])S.al[t]={b:[],hq:D.al[t].hq.map(p=>[...p])};S.gn=S.gn||{};
 if(S.scan)$('scaninfo').textContent='Using Ron\'s scan from '+scanWhen(S.scan)+', '+(window.SN||S.scan.banners.length)+' banners.';
