@@ -1,7 +1,7 @@
 # tests/test_ron_burgundy_cog.py
 from __future__ import annotations
 
-__version__ = '1.6.6'
+__version__ = '1.6.7'
 
 """Offline tests for cogs/wos/ron_burgundy.py (HotBot side of Ron Burgundy).
 
@@ -1058,6 +1058,51 @@ class MapScanTests(RonCogTests):
         page = run(self.cog.planner_page(FakeRequest()))
         self.assertTrue(str(page._path).endswith('territory_planner.html'))
         self.assertIn('/map/banners.json', page._path.read_text('utf-8'))
+
+    def test_shared_alliance_plans_save_list_and_go_back(self):
+        if not hasattr(ron.web, 'Response'):
+            self.skipTest('real aiohttp is needed')
+
+        def req(tag, body=None, query=None):
+            r = FakeRequest(query=query or {})
+            r.match_info = {'tag': tag}
+            if body is not None:
+                data = json.dumps(body).encode()
+
+                async def chunks(n):
+                    yield data
+                r.content = types.SimpleNamespace(iter_chunked=chunks)
+            return r
+        plan = lambda n: {'v': 3, 'cur': 'APX', 'al': {'APX': {'b': [[n, n]], 'hq': []}}, 'scan': {'big': 1}}
+        self.assertEqual(body(run(self.cog.planner_plans(FakeRequest()))), {})
+        with self.assertRaises(ron.web.HTTPNotFound):
+            run(self.cog.planner_plan_get(req('APX')))
+        got = body(run(self.cog.planner_plan_save(req('APX', {'by': 'Dex', 'state': plan(1)}))))
+        self.assertEqual(got['v'], 0)
+        with self.assertRaises(ron.web.HTTPTooManyRequests):    # one save every few seconds per alliance
+            run(self.cog.planner_plan_save(req('APX', {'by': 'Dex', 'state': plan(2)})))
+        self.cog._plan_last['APX'] -= 10
+        run(self.cog.planner_plan_save(req('APX', {'by': 'Sam', 'state': plan(2)})))
+        run(self.cog.planner_plan_save(req('BOS', {'state': plan(9)})))
+        listed = body(run(self.cog.planner_plans(FakeRequest())))
+        self.assertEqual(sorted(listed), ['APX', 'BOS'])
+        self.assertEqual((listed['APX']['by'], listed['APX']['n']), ('Sam', 2))
+        latest = body(run(self.cog.planner_plan_get(req('APX'))))
+        self.assertEqual(latest['state']['al']['APX']['b'], [[2, 2]])
+        self.assertNotIn('scan', latest['state'])                  # the scan is HotBot's, not saved twice
+        self.assertEqual([h['by'] for h in latest['history']], ['Sam', 'Dex'])
+        older = body(run(self.cog.planner_plan_get(req('APX', query={'v': '0'}))))
+        self.assertEqual(older['state']['al']['APX']['b'], [[1, 1]])  # go back to an earlier save
+        for bad in ({'state': {'v': 2}}, {'nope': 1}):
+            self.cog._plan_last['APX'] -= 10
+            with self.assertRaises(ron.web.HTTPBadRequest):
+                run(self.cog.planner_plan_save(req('APX', bad)))
+        with self.assertRaises(ron.web.HTTPNotFound):
+            run(self.cog.planner_plan_get(req('../x')))
+        for k in range(32):                                          # only the last 30 are kept
+            self.cog._plan_last['BOS'] = -99
+            run(self.cog.planner_plan_save(req('BOS', {'state': plan(k)})))
+        self.assertEqual(body(run(self.cog.planner_plans(FakeRequest())))['BOS']['n'], 30)
 
     def test_banner_sweep_only_when_asked_and_posts_banners_json(self):
         from unittest import mock

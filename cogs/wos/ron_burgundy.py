@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.18.0'
+__version__ = '1.19.0'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,8 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.19.0: Shared alliance plans on the /map planner: anyone with the link saves an alliance's plan for
+everyone (/map/plan/<tag>), every alliance can see every plan, and the last 30 saves of each are kept to go back to.
 v1.18.0: The territory planner is served at HotBot's own /map link, so anyone can open it without a Claude
 account, and it loads the latest banner scan from /map/banners.json by itself.
 v1.17.0: Banner sweep views are read on the Pi (scanner 1.30.0+); HotBot only merges the names it is sent,
@@ -103,6 +105,7 @@ import json
 import os
 import re
 import secrets
+import time
 from pathlib import Path
 from datetime import datetime, timezone, timedelta, date as date_cls, time as time_cls
 from typing import Any
@@ -872,6 +875,9 @@ class RonBurgundyCog(commands.Cog):
    web.post('/ron/map/read', self.map_read),
    web.get('/map', self.planner_page),                 # anyone with the link, no Claude account needed
    web.get('/map/banners.json', self.planner_banners),
+   web.get('/map/plans', self.planner_plans),
+   web.get('/map/plan/{tag}', self.planner_plan_get),
+   web.post('/map/plan/{tag}', self.planner_plan_save),
   ])
   runner = web.AppRunner(app, access_log=None)
   await runner.setup()
@@ -2892,6 +2898,72 @@ class RonBurgundyCog(commands.Cog):
     save_global_json(MAP_BANNER_DATA, b)
   return web.Response(body=banners_file(b['items'], b['made']), content_type='application/json',
                       headers={'Cache-Control': 'public, max-age=60'})
+
+ def _plan_path(self, tag):
+  if not re.fullmatch(r'[A-Za-z0-9]{2,5}', tag or ''):
+   raise web.HTTPNotFound()
+  folder = global_json_path(MAP_DATA).parent / 'map_plans'
+  folder.mkdir(parents=True, exist_ok=True)
+  return folder / f'{tag}.json'
+
+ def _plan_saves(self, path):
+  try:
+   saves = json.loads(path.read_text('utf-8'))
+   return saves if isinstance(saves, list) else []
+  except (OSError, ValueError):
+   return []
+
+ async def planner_plans(self, request):
+  """Every alliance's latest shared plan: who saved it and when."""
+  folder = global_json_path(MAP_DATA).parent / 'map_plans'
+  out = {}
+  for path in sorted(folder.glob('*.json')) if folder.is_dir() else []:
+   saves = self._plan_saves(path)
+   if saves:
+    out[path.stem] = {'saved': saves[-1].get('saved'), 'by': saves[-1].get('by', ''), 'n': len(saves)}
+  return web.json_response(out, headers={'Cache-Control': 'no-store'})
+
+ async def planner_plan_get(self, request):
+  """One alliance's shared plan: the latest, or an earlier save with ?v=<number>."""
+  saves = self._plan_saves(self._plan_path(request.match_info.get('tag')))
+  if not saves:
+   raise web.HTTPNotFound()
+  try:
+   i = int(request.query.get('v', len(saves) - 1))
+  except ValueError:
+   raise web.HTTPBadRequest(text='Bad version')
+  if not 0 <= i < len(saves):
+   raise web.HTTPNotFound()
+  history = [{'v': k, 'saved': x.get('saved'), 'by': x.get('by', '')} for k, x in enumerate(saves)][::-1]
+  return web.json_response({'v': i, 'saved': saves[i].get('saved'), 'by': saves[i].get('by', ''),
+                            'state': saves[i].get('state'), 'history': history}, headers={'Cache-Control': 'no-store'})
+
+ async def planner_plan_save(self, request):
+  """Save an alliance's plan for everyone. Anyone with the link may; the last 30 saves are kept."""
+  tag = request.match_info.get('tag')
+  path = self._plan_path(tag)
+  now = time.monotonic()
+  last = getattr(self, '_plan_last', {})
+  if now - last.get(tag, -99) < 3:
+   raise web.HTTPTooManyRequests(text='Saved a moment ago')
+  try:
+   body = json.loads(await self._read_big(request, 1_500_000))
+   state, by = body['state'], str(body.get('by') or '')[:24]
+   if not isinstance(state, dict) or state.get('v') != 3 or not isinstance(state.get('al'), dict):
+    raise ValueError('not a plan')
+  except (ValueError, KeyError, TypeError):
+   raise web.HTTPBadRequest(text='Not a planner save')
+  state.pop('scan', None)
+  async with self._lock:
+   saves = self._plan_saves(path)
+   saves.append({'saved': utcnow(), 'by': by, 'state': state})
+   saves = saves[-30:]
+   tmp = path.with_suffix('.tmp')
+   tmp.write_text(json.dumps(saves, separators=(',', ':')), 'utf-8')
+   tmp.replace(path)
+   last[tag] = now
+   self._plan_last = last
+  return web.json_response({'v': len(saves) - 1, 'saved': saves[-1]['saved']}, headers={'Cache-Control': 'no-store'})
 
  async def map_file(self, request):
   """Download by its unguessable name. No listing, no other files."""

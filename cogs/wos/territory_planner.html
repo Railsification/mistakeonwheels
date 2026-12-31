@@ -26,6 +26,8 @@ label.n{display:flex;align-items:center;gap:10px;margin:8px 0}label.n input{widt
 @media(max-width:560px){.cards{grid-template-columns:repeat(2,1fr)}.rat{grid-template-columns:repeat(2,1fr)}.tb button{padding:0 9px}}
 :focus-visible{outline:2px solid #fff;outline-offset:2px}
 </style>
+.ratio label.n{flex:1 1 64px;margin:0}.ratio input{width:100%;box-sizing:border-box}#shall button{font-size:13px;min-height:36px}
+
 <style>.pick{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 -14px;padding:10px 14px 0;background:var(--p)}.pick select{background:var(--p2);color:var(--t);border:1px solid var(--l);border-radius:10px;min-height:44px;padding:0 10px;font:inherit;font-weight:600}
 .chips{display:flex;flex-wrap:wrap;gap:6px}.chips button{background:var(--p2);border:1px solid var(--l);color:var(--t);border-radius:999px;min-height:38px;padding:0 13px;font:inherit;font-size:14px;cursor:pointer}.chips button[aria-pressed=true]{background:var(--t);color:var(--bg);font-weight:600}</style></head><body>
 <div id="w"><canvas id="c" tabindex="0" aria-label="Territory map"></canvas><div id="hint" aria-live="polite"></div>
@@ -44,10 +46,19 @@ label.n{display:flex;align-items:center;gap:10px;margin:8px 0}label.n input{widt
 <h2>Main alliances</h2><p class="m">Nobody else can build on a main alliance's land or route to its facilities. You can still pull their roads by hand from a facility or with the box. Tap to switch.</p><div class="chips" id="mains"></div>
 <h2>Problems</h2><ul class="list" id="pl"></ul>
 <h2>Auto</h2>
-<div class="row"><button class="pri" id="fill">Add 5 for the ratio</button><button id="fillw">Add 5 for wood</button><button id="trim">Trim spare banners</button></div>
+<div class="row ratio"><label class="n">Wood <input id="rwood" type="number" min="0" max="9"></label><label class="n">Meat <input id="rmeat" type="number" min="0" max="9"></label><label class="n">Coal <input id="rcoal" type="number" min="0" max="9"></label><label class="n">Iron <input id="riron" type="number" min="0" max="9"></label></div>
+<div class="row"><button class="pri" id="fillall">Use every spare banner for this ratio</button></div>
+<div class="row"><button id="fill">Add 5 for the ratio</button><button id="fillw">Add 5 for wood</button><button id="trim">Trim spare banners</button></div>
 <div class="row"><button id="badx">Remove problem banners</button><button id="nonm">Remove every non-main alliance</button></div>
-<p class="m">Adds go next to your land and pick whatever node type is furthest behind 4 wood : 4 meat : 2 coal : 1 iron. Trim pulls any banner you can lose without cutting a road, a facility, a node or a trap.</p>
+<p class="m">Set the node ratio this alliance wants (0 means none of that kind). Adds go next to your land and pick whatever node type is furthest behind it, cheapest first; "Use every spare banner" keeps adding until the banners run out, then trims any it doesn't need. Trim pulls any banner you can lose without cutting a road, a facility, a node or a trap.</p>
 <h2>The 12 facilities</h2><p class="m">Route lays the cheapest banner path from your land to the nearest one you're allowed to take.</p><ul class="list" id="fl"></ul>
+<div id="shp" hidden><h2>Shared plans</h2>
+<p class="m">Save the alliance you're planning for everyone who opens this link. Every alliance can open any alliance's plan. The last 30 saves of each are kept, so you can always go back.</p>
+<label class="n">Your name <input id="shname" maxlength="20" placeholder="shows next to your saves"></label>
+<div class="row"><button class="pri" id="shsave">Save this alliance's plan for everyone</button><button id="shload">Load this alliance's shared plan</button></div>
+<label class="n">Earlier saves <select id="shhist"><option value="">None yet</option></select></label>
+<div class="row"><button id="shold">Open that save</button></div>
+<p class="m" id="shinfo"></p><div class="row" id="shall"></div></div>
 <h2>Layouts</h2>
 <div class="row"><button class="pri" id="lscan">Load Ron's scan</button><input type="file" id="fscan" accept=".json,application/json" hidden><button id="ltoday">Everyone as today</button><button id="lplan">Claude's APX plan</button><button id="lme">This alliance back to today</button><button id="clr">Clear this alliance</button></div>
 <div class="row"><button id="diff" aria-pressed="false">Show changes from today</button><button id="cola" aria-pressed="false">Colour every alliance</button><button id="nod" aria-pressed="false">Always show nodes</button></div>
@@ -83,7 +94,7 @@ const clone=s=>JSON.parse(JSON.stringify(s));
 const todayAl=()=>{const o={};for(const t of TAGS)o[t]={b:D.al[t].b.map(p=>[...p]),hq:D.al[t].hq.map(p=>[...p])};return o};
 function fresh(){return{v:3,scan:null,cur:'APX',main:['APX','CCG','BDS','BOS'],al:todayAl(),tr:D.tr.map(p=>[...p]),gn:{APX:275}}}
 const isMain=t=>S.main.includes(t),me=()=>S.al[S.cur];
-function push(){hist.push(clone(S));if(hist.length>60)hist.shift();fut=[];}
+function push(){hist.push(clone(S));if(hist.length>60)hist.shift();fut=[];S.edited=true}
 function save(){try{localStorage.setItem('st2222',JSON.stringify(S))}catch(e){}}
 // ---------- static blocking ----------
 const stat=new Int8Array(SZ*SZ).fill(-1);
@@ -171,7 +182,7 @@ function diffOf(t){const T0=D.al[t]?D.al[t].b:[],B=S.al[t].b,tk=new Set(T0.map(p
 function woodPlan(){const d=diffOf(S.cur),gn=+$('gn').value||D.al[S.cur].b.length;let u=Math.max(0,gn-d.rem.length),w=0;for(const p of d.add){u++;w+=bcost(u)}return{...d,w,end:u}}
 function listFor(t){const d=diffOf(t),L=[t+': place '+d.add.length+', pull '+d.rem.length];if(d.rem.length)L.push('Pull:',...d.rem.map(p=>'Pull '+p[0]+':'+p[1]));if(d.add.length)L.push('Place:',...d.add.map(p=>p[0]+':'+p[1]));
  const h0=D.al[t].hq;S.al[t].hq.forEach((h,k)=>{if(h+''!==(h0[k]||'')+'')L.push('Move HQ '+(k+1)+' to '+h.join(':'))});if(t==='APX')S.tr.forEach((q,k)=>{if(q+''!==D.tr[k]+'')L.push('Trap '+(k+1)+' to '+q.join(':'))});return L.join('\n')}
-function ui(){const B=me().b,P=A.P;$('cB').textContent=B.length+' / 285';$('sB').textContent=(285-B.length>=0?(285-B.length)+' spare':'over the limit');$('cB').className='v'+(B.length>285?' bad':'');
+function ui(){showRatio();const B=me().b,P=A.P;$('cB').textContent=B.length+' / 285';$('sB').textContent=(285-B.length>=0?(285-B.length)+' spare':'over the limit');$('cB').className='v'+(B.length>285?' bad':'');
  const got=SLOTS.filter(s=>A.slot[s].best).length,own=SLOTS.filter(s=>A.slot[s].best&&A.slot[s].best[0][4]===S.cur).length;$('cF').textContent=got+' / 12';$('sF').textContent=own+' held, '+(got-own)+' to take';
  const hp=P.filter(p=>p.sev===2).length;$('cP').textContent=P.length;$('cP').className='v'+(hp?' bad':P.length?'':' okc');$('sP').textContent=hp?hp+' must fix':P.length?'warnings only':'all good';
  const wp=woodPlan();$('cW').textContent=(wp.w/1000).toFixed(1)+'m';$('sW').textContent='+'+wp.add.length+' / -'+wp.rem.length+' vs today';
@@ -218,7 +229,8 @@ function eraseBox(x0,y0,x1,y1){const rm={};let n=0;for(const t of TAGS){if((isMa
 // ---------- auto ----------
 class Heap{constructor(){this.a=[]}push(v,k){const a=this.a;a.push([k,v]);let i=a.length-1;while(i){const p=(i-1)>>1;if(a[p][0]<=a[i][0])break;[a[p],a[i]]=[a[i],a[p]];i=p}}pop(){const a=this.a,t=a[0],e=a.pop();if(a.length){a[0]=e;let i=0;for(;;){let l=2*i+1,r=l+1,m=i;if(l<a.length&&a[l][0]<a[m][0])m=l;if(r<a.length&&a[r][0]<a[m][0])m=r;if(m===i)break;[a[m],a[i]]=[a[i],a[m]];i=m}}return t}get n(){return this.a.length}}
 const OFF=[];for(let dx=-7;dx<=7;dx++)for(let dy=-7;dy<=7;dy++)if(Math.max(Math.abs(dx),Math.abs(dy))>=6)OFF.push([dx,dy]);
-function weights(){const tot=NK.reduce((a,k)=>a+A.cnt[k],0)+4,w={};for(const k of NK){const tg=NT[k][2]/11,sh=(A.cnt[k]+1)/tot;w[k]=Math.min(3,Math.max(.15,tg/sh))}return w}
+function ratio(){const r=S.ratio||{};const o={};for(const k of NK)o[k]=r[k]!=null&&r[k]!==''?Math.max(0,+r[k]||0):NT[k][2];return o}
+function weights(){const R=ratio(),sum=NK.reduce((a,k)=>a+R[k],0)||1,tot=NK.reduce((a,k)=>a+A.cnt[k],0)+4,w={};for(const k of NK){if(!R[k]){w[k]=0;continue}const tg=R[k]/sum,sh=(A.cnt[k]+1)/tot;w[k]=Math.min(3,Math.max(.15,tg/sh))}return w}
 function stepCost(x,y,w){let c=1+soft(x,y)/49*2.5,v=0;for(const i of NBi(x,y,4)){if(A.cov[i]===1)continue;const n=D.N[i];if(Math.abs(n[1]-x-.5)<=3&&Math.abs(n[2]-y-.5)<=3)v+=w[n[0]]}return Math.max(.45,c-.3*v)}
 const blocked=(x,y)=>hard(x,y)||onNode(x,y);
 function route(sl_){const tg=FF.filter(f=>f[0]+' '+f[1]===sl_&&!(isMain(f[4])&&f[4]!==S.cur));if(!tg.length){toast('Every one of those is held by a main alliance');return}
@@ -231,12 +243,12 @@ function route(sl_){const tg=FF.filter(f=>f[0]+' '+f[1]===sl_&&!(isMain(f[4])&&f
  if(end<0){toast('No path found');return}const path=[];for(let i=end;;i=PR[i]){if(PR[i]===-2)break;path.push([i%SZ,(i/SZ)|0]);if(PR[i]===-3)break}
  push();M.b.push(...path.slice().reverse());change(0);const f=goal(...path[0]);const xs=path.map(p=>p[0]).concat(f[2]),ys=path.map(p=>p[1]).concat(f[3]);go([Math.min(...xs)-25,Math.max(...xs)+25,Math.min(...ys)-25,Math.max(...ys)+25]);hl=[f[2],f[3]];
  hint('<b>'+cap(sl_)+'</b> at '+f[2]+':'+f[3]+(f[4]==='-'?', free':f[4]===S.cur?'':', take from '+f[4])+' · +'+path.length+' banners')}
-function fill(k,only){const M=me();let added=[];for(let r=0;r<k&&M.b.length<285;r++){const w=only?{wood:1,meat:0,coal:0,iron:0}:weights();let best=null;const sp=new Set;
+function fill(k,only,quiet){const M=me();let added=[];for(let r=0;r<k&&M.b.length<285;r++){const w=only?{wood:1,meat:0,coal:0,iron:0}:weights();let best=null;const sp=new Set;
   const src=M.b.filter((p,i)=>A.seen[i]&&!A.bad.has(i)).map(p=>[p,7]).concat(M.hq.map(h=>[h,11]));
   for(const[p,R_]of src)for(let dx=-R_;dx<=R_;dx++)for(let dy=-R_;dy<=R_;dy++){const x=p[0]+dx,y=p[1]+dy,kk=x*SZ+y;if(sp.has(kk))continue;sp.add(kk);if(blocked(x,y)||soft(x,y))continue;
    const cand=NBi(x,y,4).filter(i=>A.cov[i]!==1);if(!cand.length)continue;stamp(T,x,y,3,1);let v=0;for(const i of cand)if(nodeOwn(i)===1)v+=w[D.N[i][0]];stamp(T,x,y,3,-1);if(v>0&&(!best||v>best.v))best={x,y,v}}
   if(!best)break;if(!added.length)push();M.b.push([best.x,best.y]);added.push(best);analyse(0)}
- change(0);if(!added.length){toast('Nothing left to grab next to your land');return}toast('Added '+added.length+' banners');const xs=added.map(p=>p.x),ys=added.map(p=>p.y);go([Math.min(...xs)-30,Math.max(...xs)+30,Math.min(...ys)-30,Math.max(...ys)+30])}
+ change(0);if(quiet)return added.length;if(!added.length){toast('Nothing left to grab next to your land');return 0}toast('Added '+added.length+' banners');const xs=added.map(p=>p.x),ys=added.map(p=>p.y);go([Math.min(...xs)-30,Math.max(...xs)+30,Math.min(...ys)-30,Math.max(...ys)+30])}
 function trim(){const M=me(),keepN=[...A.cov.keys()].filter(i=>A.cov[i]===1),keepF=A.reach.map((r,i)=>r?i:-1).filter(i=>i>=0),o=clone(S);let n=0;const h0=M.hq[0];
  const order=M.b.slice().sort((a,b)=>cheb(b[0],b[1],h0[0],h0[1])-cheb(a[0],a[1],h0[0],h0[1]));
  for(const p of order){const i=M.b.indexOf(p);if(A.bad.has(i))continue;const sv=M.b.slice();M.b.splice(i,1);analyse(0);
@@ -264,7 +276,7 @@ const eh=()=>{hint(MH.erase+'<br><button class="btn" id="bxm" style="min-height:
 document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>{mode=b.dataset.m;document.querySelectorAll('[data-m]').forEach(q=>q.setAttribute('aria-pressed',q===b));ghost=null;c.style.cursor=mode==='look'?'grab':'crosshair';if(mode==='erase')eh();else hint(MH[mode]);dq()});
 $('un').onclick=()=>{if(!hist.length)return;fut.push(clone(S));S=hist.pop();fillCur();change()};$('re').onclick=()=>{if(!fut.length)return;hist.push(clone(S));S=fut.pop();fillCur();change()};
 document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='z'){e.preventDefault();(e.shiftKey?$('re'):$('un')).click()}});
-function setCur(t){S.cur=t;fillCur();change();fitCur();hint('Planning for <b>'+t+'</b>.')}
+function setCur(t){S.cur=t;fillCur();change();fitCur();hint('Planning for <b>'+t+'</b>.');if(typeof SHARE!=='undefined'&&SHARE){refreshHist();refreshPlans(false)}}
 $('cur').onchange=e=>setCur(e.target.value);
 $('ltoday').onclick=()=>{push();const k=S.main,cu=S.cur;S=fresh();S.main=k;S.cur=cu;fillCur();change();toast('Everyone back to today')};
 $('lplan').onclick=()=>{push();S.al.APX={b:D.plan.b.map(p=>[...p]),hq:D.plan.hq.map(p=>[...p])};S.tr=D.plan.tr.map(p=>[...p]);if(S.cur!=='APX')S.cur='APX';fillCur();change();fitCur();toast("Claude's APX plan loaded")};
@@ -284,7 +296,16 @@ $('fscan').onchange=async e=>{const f=e.target.files[0];if(!f)return;let sc;try{
 $('nonm').onclick=()=>{push();let n=0;for(const t of TAGS)if(!isMain(t)&&t!==S.cur){n+=S.al[t].b.length;S.al[t].b=[]}change();toast('Removed '+n+' banners from non-main alliances')};
 $('badx').onclick=()=>{const bad=[...A.bad.keys()];if(!bad.length){toast('No problem banners');return}push();const s=new Set(bad);me().b=me().b.filter((p,i)=>!s.has(i));change(0);toast('Removed '+bad.length+' banners')};
 for(const k of['diff','cola','nod'])$(k).onclick=e=>{opt[k]=!opt[k];e.target.setAttribute('aria-pressed',!!opt[k]);dq()};
-$('fill').onclick=()=>fill(5);$('fillw').onclick=()=>fill(5,1);$('trim').onclick=trim;$('gn').oninput=e=>{S.gn[S.cur]=+e.target.value;ui()};
+$('fill').onclick=()=>fill(5);
+function fillAll(){const b=$('fillall');if(b.disabled)return;b.disabled=true;let total=0;push();const start=clone(S);
+ const step=()=>{const spare=285-me().b.length;const n=spare>0?fill(Math.min(5,spare),0,1):0;total+=n;
+  if(n&&285-me().b.length>0){b.textContent='Adding… '+total;setTimeout(step,0);return}
+  trim();b.disabled=false;b.textContent='Use every spare banner for this ratio';
+  toast(total?'Added '+total+' banners for the ratio, then trimmed':'Nothing left to grab next to your land')};
+ hist.pop();hist.push(start);step()}
+$('fillall').onclick=fillAll;
+for(const k of ['wood','meat','coal','iron'])$('r'+k).oninput=e=>{S.ratio=Object.assign(ratio(),{[k]:Math.max(0,+e.target.value||0)});save();change(0)};
+function showRatio(){const R=ratio();for(const k of NK){const e=$('r'+k);if(document.activeElement!==e)e.value=R[k]}}$('fillw').onclick=()=>fill(5,1);$('trim').onclick=trim;$('gn').oninput=e=>{S.gn[S.cur]=+e.target.value;ui()};
 const top_=()=>$('w').scrollIntoView({behavior:'smooth'});
 document.body.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const d=b.dataset;
  if(d.p!=null){const p=A.P[+d.p];go([p.x-35,p.x+35,p.y-35,p.y+35]);hl=[p.x,p.y];hint(p.t);top_()}
@@ -326,8 +347,38 @@ try{const s0=JSON.parse(localStorage.getItem('st2222'));if(s0&&s0.v===3&&s0.al){
 if(!S){S=fresh();S.al.APX={b:D.plan.b.map(p=>[...p]),hq:D.plan.hq.map(p=>[...p])};S.tr=D.plan.tr.map(p=>[...p])}
 for(const t of TAGS)if(!S.al[t])S.al[t]={b:[],hq:D.al[t].hq.map(p=>[...p])};S.gn=S.gn||{};
 if(S.scan)$('scaninfo').textContent='Using Ron\'s scan from '+scanWhen(S.scan)+', '+(window.SN||S.scan.banners.length)+' banners.';
+// ---- Shared plans: only on HotBot's own /map link ----
+const SHARE=/^\/map\/?$/.test(location.pathname);
+const when=iso=>{try{return new Date(iso).toLocaleString([], {weekday:'short',hour:'numeric',minute:'2-digit'})}catch(e){return String(iso)}};
+async function api(path,opt){const r=await fetch(path,Object.assign({cache:'no-store'},opt||{}));if(!r.ok){const t=await r.text().catch(()=>'');throw new Error(t||String(r.status))}return r.json()}
+function seen(){S.shared=S.shared||{};return S.shared}
+function takePlan(d,tag){if(!d||!d.state||d.state.v!==3||!d.state.al)return false;push();const sc=S.scan;S=Object.assign(fresh(),d.state);S.scan=sc;
+ for(const t of TAGS)if(!S.al[t])S.al[t]={b:[],hq:[]};seen()[tag]=d.saved;S.cur=TAGS.includes(tag)?tag:S.cur;fillCur();change();fitCur();save();
+ $('shinfo').textContent='Showing '+tag+'\'s plan saved '+when(d.saved)+(d.by?' by '+d.by:'')+'.';return true}
+async function loadPlan(tag,v){try{const d=await api('/map/plan/'+encodeURIComponent(tag)+(v!=null?'?v='+v:''));if(takePlan(d,tag)){toast('Opened '+tag+'\'s plan');showHist(d.history,tag)}}
+ catch(e){toast(String(e.message).includes('404')||e.message==='404'?'No shared plan for '+tag+' yet':'Could not open the plan')}}
+function showHist(h,tag){const sel=$('shhist');sel.innerHTML='';if(!h||!h.length){sel.innerHTML='<option value="">None yet</option>';return}
+ for(const x of h){const o=document.createElement('option');o.value=x.v;o.textContent=tag+' · '+when(x.saved)+(x.by?' · '+x.by:'');sel.appendChild(o)}}
+async function refreshHist(){try{const d=await api('/map/plan/'+encodeURIComponent(S.cur));showHist(d.history,S.cur)}catch(e){showHist([],S.cur)}}
+let PLANS={};
+async function refreshPlans(auto){try{PLANS=await api('/map/plans')}catch(e){return}
+ const box=$('shall');box.innerHTML='';const tags=Object.keys(PLANS).sort((a,b)=>(isMain(b)-isMain(a))||a.localeCompare(b));
+ if(!tags.length){$('shinfo').textContent=$('shinfo').textContent||'No alliance has saved a shared plan yet.'}
+ for(const t of tags){const b=document.createElement('button');b.textContent=t+' · '+when(PLANS[t].saved)+(PLANS[t].by?' · '+PLANS[t].by:'');b.onclick=()=>loadPlan(t);box.appendChild(b)}
+ const p=PLANS[S.cur];if(!p||p.saved===seen()[S.cur])return;
+ if(auto&&!S.edited)loadPlan(S.cur);
+ else hint(S.cur+'\'s shared plan was saved '+when(p.saved)+(p.by?' by '+p.by:'')+'. <button id="shnew">Open it</button>',1),setTimeout(()=>{const x=$('shnew');if(x)x.onclick=()=>{hint('');loadPlan(S.cur)}},0)}
+if(SHARE){$('shp').hidden=false;try{$('shname').value=localStorage.getItem('st2222name')||''}catch(e){}
+ $('shname').oninput=e=>{try{localStorage.setItem('st2222name',e.target.value)}catch(x){}};
+ $('shsave').onclick=async()=>{const b=$('shsave');b.disabled=true;try{const st=clone(S);delete st.scan;delete st.shared;delete st.edited;
+   const d=await api('/map/plan/'+encodeURIComponent(S.cur),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({by:$('shname').value.trim(),state:st})});
+   seen()[S.cur]=d.saved;S.edited=false;save();toast('Saved '+S.cur+'\'s plan for everyone');$('shinfo').textContent='Saved '+S.cur+'\'s plan '+when(d.saved)+'.';refreshPlans();refreshHist()}
+  catch(e){toast('Could not save: '+e.message)}b.disabled=false};
+ $('shload').onclick=()=>loadPlan(S.cur);
+ $('shold').onclick=()=>{const v=$('shhist').value;if(v!=='')loadPlan(S.cur,+v)};
+ setTimeout(()=>Promise.resolve(window.SCANP).finally(()=>{refreshPlans(true);refreshHist()}),0);setInterval(()=>refreshPlans(false),60000)}
 // Opened from HotBot's own link: the latest scan comes straight from HotBot, nothing to load.
-if(/^\/map\/?$/.test(location.pathname))fetch('/map/banners.json',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>{
+if(/^\/map\/?$/.test(location.pathname))window.SCANP=fetch('/map/banners.json',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>{
  if(!d||!Array.isArray(d.banners)||!d.banners.length)return;if(S.scan&&String(S.scan.made||'')===String(d.made||''))return;
  const n=useScan(d,'Latest scan from HotBot.');if(n)toast('Loaded HotBot\'s latest scan')}).catch(()=>{});
 // The latest scan anyone with the right to share loaded: everyone who opens the planner gets it.
