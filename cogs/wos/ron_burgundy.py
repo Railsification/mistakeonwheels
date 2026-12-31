@@ -1,6 +1,6 @@
 # cogs/wos/ron_burgundy.py
 from __future__ import annotations
-__version__ = '1.19.0'
+__version__ = '1.20.0'
 """HotBot-side Ron control; the Raspberry Pi initiates every connection.
 
 Ron is configured independently in every HotBot guild. Existing Pi clients
@@ -13,6 +13,8 @@ Pi capabilities fan out to every configured guild, /ron chat_send and
 is de-duplicated across guilds. Adds simple `!ron ...` prefix commands for
 everyday use and Help All controls (Discord and an officer-armed WoS chat form).
 v1.11.8: a newer scanner can redo a scan for 24 hours instead of 6.
+v1.20.0: The planner's scan and shared plans answer pages on other sites too (CORS), so the copy of the
+planner on GitHub Pages works for people whose internet can't find HotBot's Railway link.
 v1.19.0: Shared alliance plans on the /map planner: anyone with the link saves an alliance's plan for
 everyone (/map/plan/<tag>), every alliance can see every plan, and the last 30 saves of each are kept to go back to.
 v1.18.0: The territory planner is served at HotBot's own /map link, so anyone can open it without a Claude
@@ -791,6 +793,10 @@ def can_manage(interaction):
  return isinstance(u, discord.Member) and (
   u.guild_permissions.manage_guild or u.guild_permissions.administrator)
 
+
+
+# The planner's scan and shared plans may be read and saved from the planner's copy on other sites (GitHub Pages).
+PLANNER_CORS = {'Access-Control-Allow-Origin': '*'}
 
 class RonBurgundyCog(commands.Cog):
  ron = app_commands.Group(name='ron', description='Ron Burgundy game monitoring and alerts')
@@ -2897,11 +2903,11 @@ class RonBurgundyCog(commands.Cog):
     b['made'] = utcnow()
     save_global_json(MAP_BANNER_DATA, b)
   return web.Response(body=banners_file(b['items'], b['made']), content_type='application/json',
-                      headers={'Cache-Control': 'public, max-age=60'})
+                      headers={'Cache-Control': 'public, max-age=60', **PLANNER_CORS})
 
  def _plan_path(self, tag):
   if not re.fullmatch(r'[A-Za-z0-9]{2,5}', tag or ''):
-   raise web.HTTPNotFound()
+   raise web.HTTPNotFound(headers=PLANNER_CORS)
   folder = global_json_path(MAP_DATA).parent / 'map_plans'
   folder.mkdir(parents=True, exist_ok=True)
   return folder / f'{tag}.json'
@@ -2921,22 +2927,22 @@ class RonBurgundyCog(commands.Cog):
    saves = self._plan_saves(path)
    if saves:
     out[path.stem] = {'saved': saves[-1].get('saved'), 'by': saves[-1].get('by', ''), 'n': len(saves)}
-  return web.json_response(out, headers={'Cache-Control': 'no-store'})
+  return web.json_response(out, headers={'Cache-Control': 'no-store', **PLANNER_CORS})
 
  async def planner_plan_get(self, request):
   """One alliance's shared plan: the latest, or an earlier save with ?v=<number>."""
   saves = self._plan_saves(self._plan_path(request.match_info.get('tag')))
   if not saves:
-   raise web.HTTPNotFound()
+   raise web.HTTPNotFound(headers=PLANNER_CORS)
   try:
    i = int(request.query.get('v', len(saves) - 1))
   except ValueError:
-   raise web.HTTPBadRequest(text='Bad version')
+   raise web.HTTPBadRequest(text='Bad version', headers=PLANNER_CORS)
   if not 0 <= i < len(saves):
-   raise web.HTTPNotFound()
+   raise web.HTTPNotFound(headers=PLANNER_CORS)
   history = [{'v': k, 'saved': x.get('saved'), 'by': x.get('by', '')} for k, x in enumerate(saves)][::-1]
   return web.json_response({'v': i, 'saved': saves[i].get('saved'), 'by': saves[i].get('by', ''),
-                            'state': saves[i].get('state'), 'history': history}, headers={'Cache-Control': 'no-store'})
+                            'state': saves[i].get('state'), 'history': history}, headers={'Cache-Control': 'no-store', **PLANNER_CORS})
 
  async def planner_plan_save(self, request):
   """Save an alliance's plan for everyone. Anyone with the link may; the last 30 saves are kept."""
@@ -2945,14 +2951,14 @@ class RonBurgundyCog(commands.Cog):
   now = time.monotonic()
   last = getattr(self, '_plan_last', {})
   if now - last.get(tag, -99) < 3:
-   raise web.HTTPTooManyRequests(text='Saved a moment ago')
+   raise web.HTTPTooManyRequests(text='Saved a moment ago', headers=PLANNER_CORS)
   try:
    body = json.loads(await self._read_big(request, 1_500_000))
    state, by = body['state'], str(body.get('by') or '')[:24]
    if not isinstance(state, dict) or state.get('v') != 3 or not isinstance(state.get('al'), dict):
     raise ValueError('not a plan')
   except (ValueError, KeyError, TypeError):
-   raise web.HTTPBadRequest(text='Not a planner save')
+   raise web.HTTPBadRequest(text='Not a planner save', headers=PLANNER_CORS)
   state.pop('scan', None)
   async with self._lock:
    saves = self._plan_saves(path)
@@ -2963,7 +2969,7 @@ class RonBurgundyCog(commands.Cog):
    tmp.replace(path)
    last[tag] = now
    self._plan_last = last
-  return web.json_response({'v': len(saves) - 1, 'saved': saves[-1]['saved']}, headers={'Cache-Control': 'no-store'})
+  return web.json_response({'v': len(saves) - 1, 'saved': saves[-1]['saved']}, headers={'Cache-Control': 'no-store', **PLANNER_CORS})
 
  async def map_file(self, request):
   """Download by its unguessable name. No listing, no other files."""

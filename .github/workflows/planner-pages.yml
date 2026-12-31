@@ -1,0 +1,44 @@
+# .github/workflows/planner-pages.yml
+# Keeps the territory planner's copy on GitHub Pages (gh-pages branch) the same as HotBot's /map,
+# for people whose internet can't find HotBot's Railway link. The copy still uses HotBot when it can.
+name: Territory planner on GitHub Pages
+on:
+  push:
+    branches: [main]
+    paths: ['cogs/wos/territory_planner.html']
+  schedule:
+    - cron: '17 */6 * * *'      # picks up a new scan from HotBot
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: planner-pages
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: main
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: site
+      - name: Copy the planner and the latest scan
+        run: |
+          cp main/cogs/wos/territory_planner.html site/index.html
+          touch site/.nojekyll
+          if curl -fsS --max-time 60 https://beneficial-enthusiasm-production-ecbe.up.railway.app/map/banners.json -o new.json \
+             && python3 -c "import json,sys; d=json.load(open('new.json')); sys.exit(0 if d.get('banners') else 1)"; then
+            mv new.json site/banners.json
+          else
+            echo "HotBot's scan not reachable; keeping the last one"
+          fi
+      - name: Publish
+        working-directory: site
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "No change"; else git commit -m "Planner update" && git push; fi

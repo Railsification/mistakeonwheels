@@ -406,9 +406,11 @@ if(!S){S=fresh();S.al.APX={b:D.plan.b.map(p=>[...p]),hq:D.plan.hq.map(p=>[...p])
 for(const t of TAGS)if(!S.al[t])S.al[t]={b:[],hq:D.al[t].hq.map(p=>[...p])};S.gn=S.gn||{};
 if(S.scan)$('scaninfo').textContent='Using Ron\'s scan from '+scanWhen(S.scan)+', '+(window.SN||S.scan.banners.length)+' banners.';
 // ---- Shared plans: only on HotBot's own /map link ----
-const SHARE=/^\/map\/?$/.test(location.pathname);
+/* the copy on GitHub Pages works for people whose internet can't find HotBot's Railway link; it still uses HotBot when it can */
+const HB=/\.github\.io$/i.test(location.hostname)?'https://beneficial-enthusiasm-production-ecbe.up.railway.app':'';
+const SHARE=!!HB||/^\/map\/?$/.test(location.pathname);
 const when=iso=>{try{return new Date(iso).toLocaleString([], {weekday:'short',hour:'numeric',minute:'2-digit'})}catch(e){return String(iso)}};
-async function api(path,opt){const r=await fetch(path,Object.assign({cache:'no-store'},opt||{}));if(!r.ok){const t=await r.text().catch(()=>'');throw new Error(t||String(r.status))}return r.json()}
+async function api(path,opt){const r=await fetch(HB+path,Object.assign({cache:'no-store'},opt||{}));if(!r.ok){const t=await r.text().catch(()=>'');throw new Error(t||String(r.status))}return r.json()}
 function seen(){S.shared=S.shared||{};return S.shared}
 function takePlan(d,tag){if(!d||!d.state||d.state.v!==3||!d.state.al)return false;push();const sc=S.scan;S=Object.assign(fresh(),d.state);S.scan=sc;
  for(const t of TAGS)if(!S.al[t])S.al[t]={b:[],hq:[]};seen()[tag]=d.saved;S.cur=TAGS.includes(tag)?tag:S.cur;fillCur();change();fitCur();save();
@@ -429,14 +431,15 @@ async function refreshPlans(auto){try{PLANS=await api('/map/plans')}catch(e){ret
 if(SHARE){$('shp').hidden=false;try{$('shname').value=localStorage.getItem('st2222name')||''}catch(e){}
  $('shname').oninput=e=>{try{localStorage.setItem('st2222name',e.target.value)}catch(x){}};
  $('shsave').onclick=async()=>{const b=$('shsave');b.disabled=true;try{const st=clone(S);delete st.scan;delete st.shared;delete st.edited;
-   const d=await api('/map/plan/'+encodeURIComponent(S.cur),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({by:$('shname').value.trim(),state:st})});
+   const d=await api('/map/plan/'+encodeURIComponent(S.cur),{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:JSON.stringify({by:$('shname').value.trim(),state:st})});
    seen()[S.cur]=d.saved;S.edited=false;save();toast('Saved '+S.cur+'\'s plan for everyone');$('shinfo').textContent='Saved '+S.cur+'\'s plan '+when(d.saved)+'.';refreshPlans();refreshHist()}
   catch(e){toast('Could not save: '+e.message)}b.disabled=false};
  $('shload').onclick=()=>loadPlan(S.cur);
  $('shold').onclick=()=>{const v=$('shhist').value;if(v!=='')loadPlan(S.cur,+v)};
  setTimeout(()=>Promise.resolve(window.SCANP).finally(()=>{refreshPlans(true);refreshHist()}),0);setInterval(()=>refreshPlans(false),60000)}
 // Opened from HotBot's own link: the latest scan comes straight from HotBot, nothing to load.
-if(/^\/map\/?$/.test(location.pathname))window.SCANP=fetch('/map/banners.json',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>{
+if(SHARE)window.SCANP=fetch(HB+'/map/banners.json',{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null)
+ .then(d=>d||(HB?fetch('banners.json',{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null):null)).then(d=>{
  if(!d||!Array.isArray(d.banners)||!d.banners.length)return;if(S.scan&&String(S.scan.made||'')===String(d.made||''))return;
  const n=useScan(d,'Latest scan from HotBot.');if(n)toast('Loaded HotBot\'s latest scan')}).catch(()=>{});
 // The latest scan anyone with the right to share loaded: everyone who opens the planner gets it.
