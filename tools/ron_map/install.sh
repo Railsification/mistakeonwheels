@@ -2,7 +2,7 @@
 # Installs Ron's map scanner as its own service next to Ron. Ron and Home Assistant are not changed.
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "Run with sudo"; exit 1; }
-RAW=https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/tools/ron_map
+RAW=https://raw.githubusercontent.com/Railsification/ron-burgundy/main/tools/ron_map
 RON=ron-burgundy-local.service
 systemctl cat "$RON" >/dev/null 2>&1 || RON=$(systemctl list-unit-files 'ron-burgundy*.service' --no-legend | awk '$1!~/update/{print $1; exit}')
 [ -n "$RON" ] || { echo "Ron is not installed on this Pi"; exit 1; }

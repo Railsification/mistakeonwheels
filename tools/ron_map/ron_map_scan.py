@@ -69,9 +69,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-__version__ = '1.30.1'
+__version__ = '1.30.2'
 HOTBOT = os.environ.get('RON_MAP_HOTBOT', 'https://beneficial-enthusiasm-production-ecbe.up.railway.app')
-SOURCE = ('https://raw.githubusercontent.com/Railsification/mistakeonwheels/main/'
+SOURCE = ('https://raw.githubusercontent.com/Railsification/ron-burgundy/main/'
           'tools/ron_map/ron_map_scan.py')
 CONFIG_DIR = Path(os.environ.get('RON_CONFIG_DIR', '/etc/ron-burgundy'))
 GAME = 'com.gof.global'

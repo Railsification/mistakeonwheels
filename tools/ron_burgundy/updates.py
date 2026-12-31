@@ -1,7 +1,7 @@
 # tools/ron_burgundy/updates.py
 from __future__ import annotations
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 import hashlib
 import json
@@ -14,7 +14,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-REPO = "Railsification/mistakeonwheels"
+REPO = "Railsification/ron-burgundy"   # Ron's own repo since ron-pi-v2.15.2
 API = f"https://api.github.com/repos/{REPO}/releases?per_page=30"
 ASSET = "ron_burgundy_pi_monitor.zip"
 CHECKSUM = ASSET + ".sha256"

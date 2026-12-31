@@ -720,6 +720,7 @@ class BannerSweepRunTests(unittest.TestCase):
                 return True
 
             def screen(self):
+                self.shots = getattr(self, 'shots', 0) + 1
                 img = np.random.default_rng(int(self.x * 7 + self.y * 13)).integers(0, 255, (960, 600, 3), dtype=np.uint8)
                 img[0, 0, :2], img[0, 1, :2] = divmod(int(self.x) + 3000, 256), divmod(int(self.y) + 3000, 256)
                 return img
@@ -738,7 +739,9 @@ class BannerSweepRunTests(unittest.TestCase):
                 (x1, y1, x2, y2), = paths
                 for _ in range(6):
                     self.move((x1 - x2) / 6, (y1 - y2) / 6)
-                    clock.sleep(.003)
+                    start, until = getattr(self, 'shots', 0), clock.monotonic() + 2
+                    while getattr(self, 'shots', 0) == start and clock.monotonic() < until:
+                        clock.sleep(.005)     # like the real finger, the drag lasts while screenshots are taken
                 self.drags = getattr(self, 'drags', 0) + 1
                 return True
         t = T()
